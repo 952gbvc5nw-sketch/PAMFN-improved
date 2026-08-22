@@ -118,13 +118,31 @@ def _device_for(model):
     return next(model.parameters()).device
 
 
-def _prepare_batch(batch, device):
-    video, audio, flow, label, _ = batch
-    return {
+def _prepare_batch(
+        batch, device, return_metadata=False, return_rubric=False):
+    video, audio, flow, label, metadata = batch[:5]
+    rubric = None
+    valid_mask = None
+    for extra in batch[5:]:
+        if "valid_mask" in extra:
+            valid_mask = extra["valid_mask"].to(device)
+        elif "factor_mask" in extra:
+            rubric = {
+                name: value.to(device)
+                for name, value in extra.items()
+            }
+    prepared = {
         "V": video.to(device),
         "F": flow.to(device),
         "A": audio.to(device),
     }, label.float().to(device)
+    if valid_mask is not None:
+        prepared[0]["valid_mask"] = valid_mask
+    if return_metadata:
+        prepared = prepared + (metadata,)
+    if return_rubric:
+        prepared = prepared + (rubric,)
+    return prepared
 
 
 def _spearman(predictions, labels):
@@ -136,7 +154,8 @@ def _spearman(predictions, labels):
 
 def train_epoch(
         model, optimizer, lr_scheduler, dataloader,
-        current_epoch, clip_grad=False):
+        current_epoch, clip_grad=False, trace_callback=None,
+        max_optimizer_steps=None):
     objective_losses = AverageMeter()
     mse_losses = AverageMeter()
     component_losses = {}
@@ -145,9 +164,28 @@ def train_epoch(
     start = time.time()
     device = _device_for(model)
     model.train()
+    set_epoch = getattr(dataloader.dataset, "set_epoch", None)
+    if set_epoch is not None:
+        set_epoch(current_epoch)
+    sampler_set_epoch = getattr(
+        dataloader.sampler, "set_epoch", None
+    )
+    if sampler_set_epoch is not None:
+        sampler_set_epoch(current_epoch)
 
+    optimizer_steps = 0
     for batch in dataloader:
-        model_input, label = _prepare_batch(batch, device)
+        if (
+                max_optimizer_steps is not None
+                and optimizer_steps >= max_optimizer_steps):
+            break
+        model_input, label, metadata, rubric_labels = _prepare_batch(
+            batch, device, return_metadata=True, return_rubric=True
+        )
+        if trace_callback is not None:
+            trace_callback(
+                current_epoch, metadata, dataloader.dataset
+            )
         prediction, other_info = model(model_input)
         component_fn = getattr(
             model, "call_training_loss_components", None
@@ -161,9 +199,9 @@ def train_epoch(
             )
             components = {}
         else:
-            components = component_fn(
-                prediction, label, **other_info
-            )
+            if rubric_labels is not None:
+                other_info["rubric_labels"] = rubric_labels
+            components = component_fn(prediction, label, **other_info)
             objective = components["objective"]
         mse = torch.mean(
             (prediction.reshape(-1) - label.reshape(-1)) ** 2
@@ -171,9 +209,31 @@ def train_epoch(
 
         optimizer.zero_grad()
         objective.backward()
+        temporal_scorer = getattr(model, "temporal_scorer", None)
+        if temporal_scorer is not None:
+            scorer_gradients = [
+                parameter.grad.detach()
+                for parameter in temporal_scorer.parameters()
+                if parameter.grad is not None
+            ]
+            if scorer_gradients:
+                scorer_grad_norm = torch.sqrt(sum(
+                    torch.sum(gradient ** 2)
+                    for gradient in scorer_gradients
+                ))
+            else:
+                scorer_grad_norm = objective.detach() * 0.0
+            beta_gradient = temporal_scorer.raw_beta.grad
+            components["scorer_parameter_grad_norm"] = scorer_grad_norm
+            components["scorer_beta_grad_abs"] = (
+                beta_gradient.detach().abs()
+                if beta_gradient is not None
+                else objective.detach() * 0.0
+            )
         if clip_grad:
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2)
         optimizer.step()
+        optimizer_steps += 1
 
         batch_size = label.shape[0]
         objective_losses.update(objective.item(), batch_size)
@@ -199,12 +259,13 @@ def train_epoch(
             name: meter.avg
             for name, meter in component_losses.items()
         },
+        "optimizer_steps": optimizer_steps,
         # Match the official training-side scale in the epoch log.
         "coef": _spearman(predictions, labels),
     }
 
 
-def test_epoch(model, dataloader):
+def test_epoch(model, dataloader, return_predictions=False):
     losses = AverageMeter()
     predictions = []
     labels = []
@@ -225,15 +286,64 @@ def test_epoch(model, dataloader):
             )
             labels.extend(label.detach().cpu().reshape(-1).tolist())
 
-    return {
+    result = {
         "time": time.time() - start,
         "loss_x100": losses.avg * 100,
         "coef": _spearman(predictions, labels) * 100,
         "prediction_std": float(np.std(predictions)),
     }
+    if return_predictions:
+        result["predictions"] = predictions
+        result["labels"] = labels
+    return result
 
 
 def _format_loss_components(components):
+    if "scorer_beta" in components:
+        return (
+            "Beta {beta:.4f} Temporal {mean:+.4f}/{std:.4f} "
+            "Global {global_mean:+.4f}/{global_std:.4f} "
+            "ResidualRatio {ratio:.4f} Grad {grad:.3e} "
+            "BetaGrad {beta_grad:.3e} \t"
+        ).format(
+            beta=components["scorer_beta"],
+            mean=components["scorer_temporal_residual_mean"],
+            std=components["scorer_temporal_residual_std"],
+            global_mean=components["scorer_global_logit_mean"],
+            global_std=components["scorer_global_logit_std"],
+            ratio=components["scorer_residual_to_global_ratio"],
+            grad=components.get("scorer_parameter_grad_norm", 0.0),
+            beta_grad=components.get("scorer_beta_grad_abs", 0.0),
+        )
+    if "coral_loss" in components:
+        thresholds = [
+            components[key] for key in sorted(components)
+            if key.startswith("coral_threshold_")
+        ]
+        gaps = [
+            components[key] for key in sorted(components)
+            if key.startswith("coral_gap_")
+        ]
+        grades = [
+            components[key] for key in sorted(components)
+            if key.startswith("coral_grade_")
+        ]
+        return (
+            "CORAL {loss:.4f} BinAcc {accuracy:.4f} "
+            "Thresholds [{thresholds}] Gaps [{gaps}] "
+            "Grades [{grades}] RankViolation {violation:.0f} "
+            "AuxX100 {weighted:.4f} \t"
+        ).format(
+            loss=components["coral_loss"],
+            accuracy=components["coral_binary_accuracy"],
+            thresholds=",".join(
+                f"{value:.4f}" for value in thresholds
+            ),
+            gaps=",".join(f"{value:.4f}" for value in gaps),
+            grades=",".join(f"{value:.3f}" for value in grades),
+            violation=components["coral_rank_violation"],
+            weighted=components["weighted_auxiliary"] * 100,
+        )
     if "grade_classification" in components:
         return (
             "GradeCE {grade:.4f} AuxX100 {weighted:.4f} \t"
@@ -276,7 +386,8 @@ def train_loop(
         model, optimizer, lr_scheduler,
         train_dataloader, test_dataloader, epoch_num,
         save_base_model="", save_final_model="", save_moniter="",
-        log_func=None, clip_grad=False):
+        log_func=None, clip_grad=False, trace_callback=None,
+        best_metric_callback=None, epoch_end_callback=None):
     log_func = log_func or print
     max_coef = 0.0
     max_avg_coef = 0.0
@@ -295,8 +406,12 @@ def train_loop(
             train_dataloader,
             current_epoch,
             clip_grad=clip_grad,
+            trace_callback=trace_callback,
         )
-        test_result = test_epoch(model, test_dataloader)
+        test_result = test_epoch(
+            model, test_dataloader,
+            return_predictions=best_metric_callback is not None,
+        )
         test_losses.append(test_result["loss_x100"])
         test_coefs.append(test_result["coef"])
         nan_coef_epochs += int(
@@ -318,10 +433,13 @@ def train_loop(
                 torch.save(model, save_base_model)
                 coefficient_of_saved_model = test_result["coef"]
 
-        if save_final_model and test_result["coef"] > max_coef:
+        is_best_coef = test_result["coef"] > max_coef
+        if save_final_model and is_best_coef:
             _ensure_parent(save_final_model)
             torch.save(model.state_dict(), save_final_model)
             coefficient_of_saved_model = test_result["coef"]
+        if best_metric_callback is not None and is_best_coef:
+            best_metric_callback(current_epoch, test_result)
 
         max_coef = max(max_coef, test_result["coef"])
         max_avg_coef = max(max_avg_coef, average_coef)
@@ -360,6 +478,8 @@ def train_loop(
                 min_loss=min_loss,
             )
         )
+        if epoch_end_callback is not None:
+            epoch_end_callback(current_epoch, model, test_result)
 
     log_func(
         f"evaluation diagnostics: nan coef epochs={nan_coef_epochs}"
