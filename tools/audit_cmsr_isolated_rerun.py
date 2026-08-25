@@ -27,6 +27,17 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def git_blob_sha256(commit, path):
+    import hashlib
+    try:
+        value = subprocess.check_output(
+            ("git", "show", "{}:{}".format(commit, path))
+        )
+    except subprocess.CalledProcessError:
+        return "commit_blob_unavailable"
+    return hashlib.sha256(value).hexdigest()
+
+
 def write_csv(path, rows):
     rows = list(rows)
     fields = []
@@ -69,6 +80,13 @@ def main():
                 "pretrain_checkpoint_hash": value.get(
                     "pretrain_checkpoint_hash", ""
                 ),
+                "feature_hashes": json.dumps(
+                    value.get("feature_hashes", {}), sort_keys=True
+                ),
+                "modality_checkpoint_hashes": json.dumps(
+                    value.get("modality_checkpoint_hashes", {}),
+                    sort_keys=True,
+                ),
                 "score_rng_trace_present": bool(
                     value.get("supervised_score_rng_trace_hash")
                 ),
@@ -85,6 +103,15 @@ def main():
     current_commit = subprocess.check_output(
         ("git", "rev-parse", "HEAD"), text=True
     ).strip()
+    for commit in sorted(commits):
+        for source in (
+                "pipeline_cmsr_score_priority.py", "models/pamfn.py",
+                "tools/run_cmsr_normcap_multiseed.sh"):
+            result_rows.append({
+                "kind": "old_seed1_commit_source", "path": source,
+                "file_hash": git_blob_sha256(commit, source),
+                "git_commit": commit,
+            })
     for source in SOURCES:
         path = Path(source)
         result_rows.append({
