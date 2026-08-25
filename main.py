@@ -88,8 +88,17 @@ def parser_args():
     parser.add_argument("--cmsr_score_priority_output_dir", default="")
     parser.add_argument(
         "--cmsr_score_priority_mode",
-        choices=("joint", "pcgrad", "norm_cap", "spca"),
+        choices=(
+            "base", "pretrain_only", "joint", "pcgrad", "norm_cap",
+            "spca", "static_matched",
+        ),
         default="joint",
+    )
+    parser.add_argument("--cmsr_static_scale", type=float, default=None)
+    parser.add_argument("--cmsr_fairness_reference", default="")
+    parser.add_argument(
+        "--cmsr_lightweight_logging", action="store_true",
+        help="retain epoch summaries while disabling per-batch module CSVs",
     )
     parser.add_argument(
         "--cmsr_score_priority_steps", type=int, default=0,
@@ -379,6 +388,13 @@ def validate_args(parser, args):
                 args.cmsr_score_priority_resume
                 and args.cmsr_score_priority_operation != "stage_c"):
             parser.error("CMSR score-priority resume is Stage-C only")
+        if (
+                args.cmsr_score_priority_mode == "static_matched"
+                and args.cmsr_static_scale is None):
+            parser.error("static_matched requires --cmsr_static_scale")
+        if args.cmsr_static_scale is not None and not (
+                0.0 < args.cmsr_static_scale <= 1.0):
+            parser.error("--cmsr_static_scale must be in (0, 1]")
     if args.cmsr_pretrain_epochs not in (1, 50):
         parser.error("--cmsr_pretrain_epochs must be 50, or 1 for smoke")
     if (
@@ -1113,6 +1129,9 @@ def main():
             clip_grad=current["clip_grad"],
             max_optimizer_steps=args.cmsr_score_priority_steps,
             resume=args.cmsr_score_priority_resume,
+            static_scale=args.cmsr_static_scale,
+            lightweight_logging=args.cmsr_lightweight_logging,
+            fairness_reference=args.cmsr_fairness_reference,
             **common,
         )
         return

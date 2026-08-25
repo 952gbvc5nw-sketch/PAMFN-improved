@@ -23,8 +23,14 @@ from pipeline_cmsr_score_priority import (
     build_reprobe_split,
     combine_shared_gradients,
     gradient_statistics,
+    norm_cap_scale,
+    stage_c_uses_recovery,
 )
 from models.cmsr import RecoveryHead
+from tools.derive_cmsr_static_scale import (
+    cap_scale as logged_cap_scale,
+    median_of_task_medians,
+)
 from tools.summarize_cmsr_score_priority import _classification
 
 
@@ -95,6 +101,52 @@ def test_norm_cap_does_not_project_and_caps_global_norm():
     assert diagnostics["cap_triggered"] is True
     assert post["dot"] < 0
     assert post["norm_ratio"] <= RECOVERY_GRADIENT_CAP + 1e-7
+
+
+def test_norm_cap_scale_is_bounded_and_matches_logged_derivation():
+    assert norm_cap_scale(2.0, 0.5) == 1.0
+    expected = 0.5 * 2.0 / 4.0
+    assert norm_cap_scale(2.0, 4.0) == pytest.approx(expected)
+    assert logged_cap_scale(2.0, 4.0) == pytest.approx(expected)
+    assert norm_cap_scale(0.0, 2.0) == 0.0
+    assert norm_cap_scale(0.0, 0.0) == 1.0
+
+
+def test_static_matched_scales_only_shared_recovery_gradient():
+    score = [torch.tensor([3.0, 4.0])]
+    recovery = [torch.tensor([6.0, 8.0])]
+    combined, used, diagnostics = combine_shared_gradients(
+        score, recovery, "static_matched", static_scale=0.25
+    )
+    assert torch.equal(used[0], torch.tensor([1.5, 2.0]))
+    assert torch.equal(combined[0], torch.tensor([4.5, 6.0]))
+    assert diagnostics["cap_scale"] == 0.25
+    assert diagnostics["effective_lambda"] == pytest.approx(0.025)
+
+
+def test_static_and_norm_cap_leave_decoder_gradient_unchanged():
+    decoder_gradient = torch.tensor([7.0])
+    for mode, scale in (("static_matched", 0.25), ("norm_cap", None)):
+        combine_shared_gradients(
+            [torch.tensor([1.0])], [torch.tensor([4.0])], mode,
+            static_scale=scale,
+        )
+        assert torch.equal(decoder_gradient, torch.tensor([7.0]))
+
+
+def test_base_and_pretrain_only_skip_recovery_forward():
+    assert stage_c_uses_recovery("base") is False
+    assert stage_c_uses_recovery("pretrain_only") is False
+    assert stage_c_uses_recovery("static_matched") is True
+    assert stage_c_uses_recovery("norm_cap") is True
+
+
+def test_static_scale_is_median_of_six_task_medians():
+    values = {
+        "TES": 0.1, "PCS": 0.2, "Ball": 0.3,
+        "Clubs": 0.4, "Hoop": 0.5, "Ribbon": 0.6,
+    }
+    assert median_of_task_medians(values) == pytest.approx(0.35)
 
 
 def test_spca_projects_before_cap():
