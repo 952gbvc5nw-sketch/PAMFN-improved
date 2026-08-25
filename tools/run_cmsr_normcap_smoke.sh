@@ -12,11 +12,20 @@ METHODS=(base pretrain_only static_matched norm_cap)
 
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 mkdir -p "$ROOT" "$REPORT_ROOT"
-{
-  echo "# Norm-Capped CMSR unit tests"
-  echo
-  python -m pytest -q tests/test_cmsr_score_priority.py
-} 2>&1 | tee "$REPORT_ROOT/unit_tests.md"
+if python -c "import pytest" >/dev/null 2>&1; then
+  {
+    echo "# Norm-Capped CMSR unit tests"
+    echo
+    python -m pytest -q tests/test_cmsr_score_priority.py
+  } 2>&1 | tee "$REPORT_ROOT/unit_tests.md"
+else
+  {
+    echo "# Norm-Capped CMSR server runtime self-check"
+    echo
+    echo "pytest unavailable; running dependency-free assertions."
+    python tools/check_cmsr_normcap_runtime.py
+  } 2>&1 | tee "$REPORT_ROOT/unit_tests.md"
+fi
 python tools/derive_cmsr_static_scale.py \
   --seed0_root "$SEED0_ROOT" --output_dir "$REPORT_ROOT"
 STATIC_SCALE="$(python -c "import json; print(json.load(open('$REPORT_ROOT/static_scale.json'))['static_scale'])")"
