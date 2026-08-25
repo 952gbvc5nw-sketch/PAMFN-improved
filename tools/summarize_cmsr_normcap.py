@@ -91,6 +91,9 @@ def load_seed(root, seed):
                 ],
                 "train_order_hash": value["supervised_train_order_hash"],
                 "crop_trace_hash": value["supervised_crop_trace_hash"],
+                "score_rng_trace_hash": value[
+                    "supervised_score_rng_trace_hash"
+                ],
                 "mask_trace_hash": value.get(
                     "supervised_recovery_mask_trace_hash"
                 ),
@@ -130,6 +133,9 @@ def fairness_rows(rows):
             }) == 1,
             "crop_trace_same": len({
                 row["crop_trace_hash"] for row in task_rows
+            }) == 1,
+            "score_forward_rng_same": len({
+                row["score_rng_trace_hash"] for row in task_rows
             }) == 1,
             "fairness_rng_same": all(
                 row["fairness_reference_hash"]
@@ -217,6 +223,9 @@ def seed_gate(rows, fairness):
     avg_static = np.asarray([
         row["best_avg_coef_delta"] for row in norm_static
     ])
+    mse_base = np.asarray([
+        row["mse_delta_fraction"] for row in norm_base
+    ])
     leave_max = float((best_base.sum() - best_base.max()) / 5.0)
     table = grouped(rows)
     checks = {
@@ -237,9 +246,12 @@ def seed_gate(rows, fairness):
         "vs_static_coef_median_nonnegative": (
             float(np.median(best_static)) >= 0
         ),
-        "mse_worsening_at_most_2pct": (
-            macro["norm_cap"]["mse_macro"]
-            <= 1.02 * macro["base"]["mse_macro"]
+        "vs_static_avg_median_nonnegative": (
+            float(np.median(avg_static)) >= 0
+        ),
+        "mse_nonworse_4_of_6": int(np.sum(mse_base <= 0)) >= 4,
+        "mse_median_worsening_at_most_2pct": (
+            float(np.median(mse_base)) <= 0.02
         ),
         "no_new_score_collapse": all(
             not table[task, "norm_cap"]["score_collapse"]
@@ -261,6 +273,10 @@ def seed_gate(rows, fairness):
             "vs_static_best": float(best_static.mean()),
             "vs_static_best_avg": float(avg_static.mean()),
             "leave_max_out_vs_base": leave_max,
+            "mse_relative_change_median": float(np.median(mse_base)),
+            "mse_nonworse_task_count": int(np.sum(mse_base <= 0)),
+            "macro_mse_norm_cap": float(macro["norm_cap"]["mse_macro"]),
+            "macro_mse_base": float(macro["base"]["mse_macro"]),
         },
     }
 
@@ -268,7 +284,7 @@ def seed_gate(rows, fairness):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True)
-    parser.add_argument("--seed", type=int, choices=(1, 2), required=True)
+    parser.add_argument("--seed", type=int, choices=(0, 1, 2), required=True)
     parser.add_argument("--output_dir", required=True)
     args = parser.parse_args()
     output = Path(args.output_dir)
@@ -291,6 +307,13 @@ def main():
     write_csv(output / (prefix + "_per_task.csv"), rows)
     write_csv(output / (prefix + "_macro.csv"), macros)
     write_csv(output / (prefix + "_paired_differences.csv"), pairs)
+    write_csv(output / (prefix + "_mse_robustness.csv"), [{
+        "seed": row["seed"],
+        "task": row["task"],
+        "mse_delta_fraction": row["mse_delta_fraction"],
+        "mse_nonworse": row["mse_delta_fraction"] <= 0,
+        "mse_within_2pct": row["mse_delta_fraction"] <= 0.02,
+    } for row in paired(rows, "norm_cap", "base")])
     write_csv(output / (prefix + "_effective_lambda.csv"), [{
         "seed": row["seed"], "task": row["task"],
         "method": row["method"], "static_scale": row["static_scale"],

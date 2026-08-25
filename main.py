@@ -631,6 +631,7 @@ def build_configs(args, config):
     )
     dataset_config = {
         "dataset_name": args.action,
+        "feats": int(args.feats),
         "feat_dir": args.feat_dir,
         "rgb_feat": config.features["V"],
         "flow_feat": config.features["F"],

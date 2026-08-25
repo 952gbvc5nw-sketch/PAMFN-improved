@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 
 import pipeline_cmsr_score_priority as score_priority
+import pipeline_cmsr as cmsr
 from pipeline_cmsr_score_priority import (
     EPSILON,
     LAMBDA_REC,
@@ -24,8 +25,16 @@ from pipeline_cmsr_score_priority import (
     build_reprobe_split,
     combine_shared_gradients,
     gradient_statistics,
+    isolated_diagnostic_state,
     norm_cap_scale,
     stage_c_uses_recovery,
+)
+from utils.reproducibility import (
+    canonical_hash,
+    restore_rng_state,
+    rng_state,
+    rng_states_equal,
+    seed_all,
 )
 from models.cmsr import RecoveryHead
 from tools.derive_cmsr_static_scale import (
@@ -58,6 +67,21 @@ class TinyAuditSystem(nn.Module):
         return {"loss": self.anchor.new_tensor(1.0)}
 
 
+class TinyStatefulSystem(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.batch_norm = nn.BatchNorm1d(3)
+        self.dropout = nn.Dropout(0.4)
+        self.decoder = nn.Linear(3, 1)
+
+    def forward(self, inputs):
+        hidden = self.dropout(self.batch_norm(inputs))
+        policy = torch.nn.functional.gumbel_softmax(
+            hidden, tau=1.0, hard=True, dim=1
+        )
+        return hidden, policy, self.decoder(hidden)
+
+
 def test_fixed_decoder_audit_temporarily_enables_diagnostics(monkeypatch):
     system = TinyAuditSystem()
     decoder_state = {
@@ -76,6 +100,115 @@ def test_fixed_decoder_audit_temporarily_enables_diagnostics(monkeypatch):
     assert system.pamfn.cmsr_diagnostics is False
     assert system.training is True
     assert system.target_embeddings.training is False
+
+
+def test_recovery_rng_and_buffers_do_not_change_next_score_forward():
+    seed_all(17)
+    model_a = TinyStatefulSystem().train()
+    model_b = TinyStatefulSystem().train()
+    model_b.load_state_dict(model_a.state_dict())
+    initial_rng = rng_state()
+    first = torch.tensor([
+        [1.0, 2.0, 3.0], [3.0, 1.0, 2.0],
+        [2.0, 3.0, 1.0], [1.5, 2.5, 3.5],
+    ])
+    second = first + 0.25
+
+    restore_rng_state(initial_rng)
+    model_a(first)
+    a_hidden, a_policy, _ = model_a(second)
+    a_rng = rng_state()
+
+    restore_rng_state(initial_rng)
+    model_b(first)
+    with isolated_diagnostic_state(model_b, 991):
+        _, _, recovery_prediction = model_b(first * 0.5)
+        recovery_grads = torch.autograd.grad(
+            recovery_prediction.square().mean(), model_b.parameters(),
+            allow_unused=True,
+        )
+    b_hidden, b_policy, _ = model_b(second)
+    b_rng = rng_state()
+
+    assert any(
+        value is not None and torch.linalg.vector_norm(value) > 0
+        for value in recovery_grads
+    )
+    assert torch.equal(a_hidden, b_hidden)
+    assert torch.equal(a_policy, b_policy)
+    assert rng_states_equal(a_rng, b_rng)
+    assert all(
+        torch.equal(a, b)
+        for a, b in zip(model_a.buffers(), model_b.buffers())
+    )
+
+
+def test_recovery_restores_every_registered_buffer_with_decoder_gradient():
+    seed_all(23)
+    model = TinyStatefulSystem().train()
+    inputs = torch.tensor([
+        [1.0, 2.0, 3.0], [3.0, 1.0, 2.0],
+        [2.0, 3.0, 1.0], [1.5, 2.5, 3.5],
+    ])
+    model(inputs)
+    before = {
+        name: value.detach().clone() for name, value in model.named_buffers()
+    }
+    with isolated_diagnostic_state(model, 1234):
+        _, _, prediction = model(inputs * 2.0)
+        encoder_grad, decoder_grad = torch.autograd.grad(
+            prediction.square().mean(),
+            (model.batch_norm.weight, model.decoder.weight),
+        )
+    after = dict(model.named_buffers())
+    assert set(before) == set(after)
+    assert all(torch.equal(before[name], after[name]) for name in before)
+    assert torch.linalg.vector_norm(encoder_grad) > 0
+    assert torch.linalg.vector_norm(decoder_grad) > 0
+
+
+def test_pretrain_manifest_requires_exact_task_seed_and_source(monkeypatch):
+    monkeypatch.setattr(
+        cmsr, "file_sha256", lambda path: "hash:" + str(path)
+    )
+    monkeypatch.setattr(cmsr, "_git_snapshot", lambda: {
+        "git_commit": "commit", "branch": "branch", "git_diff_stat": "",
+    })
+    optimizer = {"optim": "Adam", "lr": 1e-4}
+    scheduler = {
+        "scheduler": "CosineAnnealingLR", "T_max": 50,
+        "eta_min": 1e-6,
+    }
+    config = {"task": "Ball", "seed": 0}
+    manifest = {
+        "task": "Ball", "seed": 0, "feats": 2, "mode": "cmsr",
+        "mask_ratio": 0.25, "pretrain_epochs": 50,
+        "test_access_count": 0,
+        "optimizer_config": optimizer,
+        "optimizer_config_hash": canonical_hash(optimizer),
+        "scheduler_config": scheduler,
+        "scheduler_config_hash": canonical_hash(scheduler),
+        "pretrain_config": config,
+        "pretrain_config_hash": canonical_hash(config),
+        "feature_paths": {"rgb": "rgb.npy"},
+        "feature_hashes": {"rgb": "hash:rgb.npy"},
+        "label_path": "train.txt", "label_hash": "hash:train.txt",
+        "source_file_paths": {"pipeline": "pipeline.py"},
+        "source_file_hashes": {"pipeline": "hash:pipeline.py"},
+        "source_commit": "commit",
+    }
+    checkpoint = {
+        "task": "Ball", "seed": 0, "mode": "cmsr",
+        "pretrain_epochs": 50, "test_access_count": 0,
+        "pretrain_manifest": manifest,
+    }
+    assert cmsr.validate_pretrain_manifest(
+        checkpoint, "Ball", 0, feats=2, pretrain_epochs=50
+    ) is manifest
+    with pytest.raises(ValueError, match="seed"):
+        cmsr.validate_pretrain_manifest(
+            checkpoint, "Ball", 1, feats=2, pretrain_epochs=50
+        )
 
 
 def test_weighted_recovery_gradient_contains_frozen_lambda():

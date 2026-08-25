@@ -4,6 +4,7 @@ The module is intentionally isolated from the default PAMFN training path.
 All scoring experiments retain the original Legacy train/test protocol.
 """
 
+import contextlib
 import copy
 import csv
 import hashlib
@@ -54,6 +55,8 @@ from utils.reproducibility import (
     isolated_rng,
     restore_rng_state,
     rng_state,
+    rng_state_sha256,
+    rng_states_equal,
     stable_seed,
     state_dict_sha256,
 )
@@ -74,6 +77,19 @@ def stage_c_uses_recovery(mode):
     if mode not in STAGE_C_MODES:
         raise ValueError("unknown score-priority mode: " + str(mode))
     return mode not in ("base", "pretrain_only")
+
+
+@contextlib.contextmanager
+def isolated_diagnostic_state(model, seed):
+    """Keep a recovery/diagnostic forward from changing score state."""
+    saved_rng = rng_state()
+    saved_buffers = _save_buffers(model)
+    try:
+        with isolated_rng(seed):
+            yield
+    finally:
+        _restore_buffers(model, saved_buffers)
+        restore_rng_state(saved_rng)
 
 
 def _stage_c_finite_coef(value):
@@ -935,21 +951,25 @@ def _fixed_audit_recovery(
     batch = next(iter(loader))
     inputs, valid_mask, sample_ids, _ = _prepare_pretrain_batch(batch, device)
     rows = []
-    with torch.no_grad():
-        for modality in MODALITIES:
-            result = system(
-                inputs, valid_mask, sample_ids,
-                dataset_config["dataset_name"], seed, 0, 0,
-                target_modality=modality,
-            )
-            rows.append({
-                "target_modality": modality,
-                "recovery_loss": float(result["loss"].item()),
-                "prediction_variance": float(
-                    result["prediction_variance"].item()
-                ),
-                "target_variance": float(result["target_variance"].item()),
-            })
+    diagnostic_seed = stable_seed(
+        "cmsr_retention_audit", dataset_config["dataset_name"], seed
+    )
+    with isolated_diagnostic_state(system, diagnostic_seed):
+        with torch.no_grad():
+            for modality in MODALITIES:
+                result = system(
+                    inputs, valid_mask, sample_ids,
+                    dataset_config["dataset_name"], seed, 0, 0,
+                    target_modality=modality,
+                )
+                rows.append({
+                    "target_modality": modality,
+                    "recovery_loss": float(result["loss"].item()),
+                    "prediction_variance": float(
+                        result["prediction_variance"].item()
+                    ),
+                    "target_variance": float(result["target_variance"].item()),
+                })
     del system
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -983,13 +1003,17 @@ def _audit_loss_with_fixed_decoder(
             batch, device
         )
         losses = []
-        with torch.no_grad():
-            for modality in MODALITIES:
-                result = system(
-                    inputs, valid_mask, sample_ids, task, seed, 0, 0,
-                    target_modality=modality,
-                )
-                losses.append(float(result["loss"].item()))
+        diagnostic_seed = stable_seed(
+            "cmsr_fixed_decoder_audit", task, seed
+        )
+        with isolated_diagnostic_state(system, diagnostic_seed):
+            with torch.no_grad():
+                for modality in MODALITIES:
+                    result = system(
+                        inputs, valid_mask, sample_ids, task, seed, 0, 0,
+                        target_modality=modality,
+                    )
+                    losses.append(float(result["loss"].item()))
     finally:
         system.recovery_heads.load_state_dict(online_state)
         system.pamfn.cmsr_diagnostics = online_diagnostics
@@ -1003,11 +1027,13 @@ def _stage_c_checkpoint(
         system, optimizer, scheduler, epoch, histories, best,
         trace, task, seed, mode, pretrain_hash, static_scale,
         lightweight_logging, fairness_schedule, order_trace,
-        crop_trace, mask_trace, recovery_forward_count):
+        crop_trace, mask_trace, score_rng_trace, recovery_forward_count,
+        source_commit):
     return {
         "task": task,
         "seed": int(seed),
         "mode": mode,
+        "source_commit": source_commit,
         "epoch": int(epoch),
         "system_state_dict": _cpu_state_dict(system),
         "optimizer_state_dict": optimizer.state_dict(),
@@ -1027,6 +1053,7 @@ def _stage_c_checkpoint(
         "supervised_order_trace": order_trace,
         "supervised_crop_trace": crop_trace,
         "recovery_mask_trace": mask_trace,
+        "score_rng_trace": score_rng_trace,
         "recovery_forward_count": int(recovery_forward_count),
         "epsilon": EPSILON,
     }
@@ -1071,6 +1098,9 @@ def go_cmsr_score_priority_stage_c(
     task = dataset_config["dataset_name"]
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
+    run_snapshot = _git_snapshot()
+    if run_snapshot["git_diff_stat"]:
+        raise RuntimeError("CMSR_STAGE_C_DIRTY_SOURCE")
     setup_seed(seed)
 
     # Reconstruct the exact PAMFN initialization used before CMSR pretraining.
@@ -1088,7 +1118,10 @@ def go_cmsr_score_priority_stage_c(
         dataset_config, train_generator=train_generator
     )
     pretrain = _load_and_validate_pretrain(
-        pretrain_checkpoint, task, seed, "cmsr"
+        pretrain_checkpoint, task, seed, "cmsr",
+        require_manifest=True,
+        feats=dataset_config.get("feats", 2),
+        pretrain_epochs=1 if max_optimizer_steps else 50,
     )
     if pretrain.get("pretrain_initial_pamfn_hash") != original_initial_hash:
         raise RuntimeError("CMSR_STAGE_C_PRETRAIN_INITIALIZATION_MISMATCH")
@@ -1189,6 +1222,9 @@ def go_cmsr_score_priority_stage_c(
     mask_trace = hashlib.sha256(
         ("cmsr-mask:" + task + ":" + str(seed)).encode("utf-8")
     ).hexdigest()
+    score_rng_trace = hashlib.sha256(
+        ("cmsr-score-rng:" + task + ":" + str(seed)).encode("utf-8")
+    ).hexdigest()
     recovery_forward_count = 0
     start_epoch = 0
     if resume and resume_path.exists():
@@ -1203,6 +1239,7 @@ def go_cmsr_score_priority_stage_c(
             "static_scale": static_scale,
             "lightweight_logging": bool(lightweight_logging),
             "epsilon": EPSILON,
+            "source_commit": run_snapshot["git_commit"],
         }
         for field, value in expected.items():
             if checkpoint.get(field) != value:
@@ -1222,6 +1259,9 @@ def go_cmsr_score_priority_stage_c(
         order_trace = checkpoint.get("supervised_order_trace", order_trace)
         crop_trace = checkpoint.get("supervised_crop_trace", crop_trace)
         mask_trace = checkpoint.get("recovery_mask_trace", mask_trace)
+        score_rng_trace = checkpoint.get(
+            "score_rng_trace", score_rng_trace
+        )
         recovery_forward_count = int(checkpoint.get(
             "recovery_forward_count", 0
         ))
@@ -1275,22 +1315,38 @@ def go_cmsr_score_priority_stage_c(
             )
             shared_score = score_all[:len(shared)]
             score_head_grads = score_all[len(shared):]
+            rng_after_score = rng_state()
+            score_rng_trace = _rolling_trace(score_rng_trace, {
+                "epoch": epoch,
+                "batch": batch_index,
+                "rng": rng_state_sha256(rng_after_score),
+            })
 
             recovery_enabled = stage_c_uses_recovery(mode)
             if recovery_enabled:
-                recovery = system(
-                    inputs, valid_mask, sample_ids, task, seed,
-                    epoch, batch_index, target_modality=modality,
+                recovery_seed = stable_seed(
+                    "cmsr_supervised_recovery", task, seed,
+                    epoch, batch_index,
                 )
-                recovery_forward_count += 1
-                weighted_recovery_loss = LAMBDA_REC * recovery["loss"]
-                recovery_parameters = [
-                    row[1] for row in shared + recovery_only
-                ]
-                recovery_all = torch.autograd.grad(
-                    weighted_recovery_loss, recovery_parameters,
-                    allow_unused=True,
-                )
+                with isolated_diagnostic_state(system, recovery_seed):
+                    recovery = system(
+                        inputs, valid_mask, sample_ids, task, seed,
+                        epoch, batch_index, target_modality=modality,
+                    )
+                    recovery_forward_count += 1
+                    weighted_recovery_loss = LAMBDA_REC * recovery["loss"]
+                    recovery_parameters = [
+                        row[1] for row in shared + recovery_only
+                    ]
+                    recovery_all = torch.autograd.grad(
+                        weighted_recovery_loss, recovery_parameters,
+                        allow_unused=True,
+                    )
+                if max_optimizer_steps and not rng_states_equal(
+                        rng_state(), rng_after_score):
+                    raise RuntimeError(
+                        "CMSR_RECOVERY_RNG_NONINTERFERENCE_FAILED"
+                    )
                 shared_recovery = recovery_all[:len(shared)]
                 decoder_grads = recovery_all[len(shared):]
                 combined, used_recovery, diagnostic = (
@@ -1628,7 +1684,9 @@ def go_cmsr_score_priority_stage_c(
                 system, optimizer, scheduler, epoch, histories, best,
                 trace, task, seed, mode, pretrain_hash, static_scale,
                 lightweight_logging, fairness_schedule, order_trace,
-                crop_trace, mask_trace, recovery_forward_count,
+                crop_trace, mask_trace, score_rng_trace,
+                recovery_forward_count,
+                run_snapshot["git_commit"],
             )
             _save_torch_atomic(resume_payload, resume_path)
         audit_text = (
@@ -1667,12 +1725,14 @@ def go_cmsr_score_priority_stage_c(
     best_evaluation_rng = best.get("evaluation_rng_state")
     if best_evaluation_rng is not None:
         current_rng = rng_state()
+        reload_buffers = _save_buffers(reloaded)
         try:
             restore_rng_state(best_evaluation_rng)
             reload_test = test_epoch(
                 reloaded.pamfn, test_loader, return_predictions=True
             )
         finally:
+            _restore_buffers(reloaded, reload_buffers)
             restore_rng_state(current_rng)
         reload_reference_metrics = best["same_checkpoint"]
         reload_reference_source = "captured_best_evaluation_rng"
@@ -1680,11 +1740,11 @@ def go_cmsr_score_priority_stage_c(
         replay_seed = stable_seed(
             "cmsr_stage_c_checkpoint_reload", task, seed, mode
         )
-        with isolated_rng(replay_seed):
+        with isolated_diagnostic_state(reloaded, replay_seed):
             reference_test = test_epoch(
                 reloaded.pamfn, test_loader, return_predictions=True
             )
-        with isolated_rng(replay_seed):
+        with isolated_diagnostic_state(reloaded, replay_seed):
             reload_test = test_epoch(
                 reloaded.pamfn, test_loader, return_predictions=True
             )
@@ -1811,6 +1871,7 @@ def go_cmsr_score_priority_stage_c(
         ),
         "supervised_train_order_hash": order_trace,
         "supervised_crop_trace_hash": crop_trace,
+        "supervised_score_rng_trace_hash": score_rng_trace,
         "supervised_recovery_mask_trace_hash": (
             mask_trace if recovery_forward_count else None
         ),
@@ -1902,7 +1963,7 @@ def go_cmsr_score_priority_stage_c(
             "lightweight_logging": bool(lightweight_logging),
             "epsilon": EPSILON,
         }),
-        **_git_snapshot(),
+        **run_snapshot,
     }
     _write_json(output / "stage_c_result.json", result)
     return result

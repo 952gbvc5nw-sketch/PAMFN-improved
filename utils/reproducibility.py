@@ -72,6 +72,41 @@ def restore_rng_state(states):
         torch.cuda.set_rng_state_all(states["cuda"])
 
 
+def rng_states_equal(first, second):
+    if first["python"] != second["python"]:
+        return False
+    first_numpy = first["numpy"]
+    second_numpy = second["numpy"]
+    if (
+            first_numpy[0] != second_numpy[0]
+            or not np.array_equal(first_numpy[1], second_numpy[1])
+            or first_numpy[2:] != second_numpy[2:]):
+        return False
+    if not torch.equal(first["torch"], second["torch"]):
+        return False
+    first_cuda = first.get("cuda", ())
+    second_cuda = second.get("cuda", ())
+    return (
+        len(first_cuda) == len(second_cuda)
+        and all(torch.equal(a, b) for a, b in zip(first_cuda, second_cuda))
+    )
+
+
+def rng_state_sha256(states):
+    digest = hashlib.sha256()
+    digest.update(repr(states["python"]).encode("utf-8"))
+    numpy_state = states["numpy"]
+    digest.update(str(numpy_state[0]).encode("ascii"))
+    digest.update(numpy_state[1].tobytes())
+    digest.update(repr(numpy_state[2:]).encode("utf-8"))
+    for value in (states["torch"],) + tuple(states.get("cuda", ())):
+        tensor = value.detach().cpu().contiguous()
+        digest.update(str(tensor.dtype).encode("ascii"))
+        digest.update(str(tuple(tensor.shape)).encode("ascii"))
+        digest.update(tensor.numpy().tobytes())
+    return digest.hexdigest()
+
+
 def seed_all(seed):
     random.seed(seed)
     np.random.seed(seed)

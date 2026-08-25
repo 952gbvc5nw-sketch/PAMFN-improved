@@ -99,6 +99,133 @@ def _modality_checkpoint_hashes(model_config, task):
     }
 
 
+def _pretrain_source_paths(task, feats):
+    config_name = "FISV" if task in ("TES", "PCS") else "RG"
+    return {
+        "main.py": Path("main.py"),
+        "pipeline_cmsr.py": Path("pipeline_cmsr.py"),
+        "models/cmsr.py": Path("models/cmsr.py"),
+        "models/pamfn.py": Path("models/pamfn.py"),
+        "datasets.py": Path("datasets.py"),
+        "utils/reproducibility.py": Path("utils/reproducibility.py"),
+        "config": Path("configs") / "{}_feats{}.py".format(
+            config_name, feats
+        ),
+    }
+
+
+def _build_pretrain_manifest(
+        model_config, optimizer_config, dataset_config, mode,
+        pretrain_epochs, initial_hash, initial_score_hash,
+        test_access_count):
+    task = dataset_config["dataset_name"]
+    feats = int(dataset_config.get("feats", 2))
+    feature_paths = _feature_paths(dataset_config)
+    feature_hashes = {
+        name: file_sha256(path) for name, path in feature_paths.items()
+    }
+    label_path = _label_path(task, True)
+    source_paths = _pretrain_source_paths(task, feats)
+    snapshot = _git_snapshot()
+    scheduler_config = {
+        "scheduler": "CosineAnnealingLR",
+        "T_max": int(pretrain_epochs),
+        "eta_min": min(float(optimizer_config["lr"]), 1e-6),
+    }
+    pretrain_config = {
+        "model": model_config,
+        "optimizer": optimizer_config,
+        "scheduler": scheduler_config,
+        "dataset": dataset_config,
+        "mode": mode,
+        "pretrain_epochs": int(pretrain_epochs),
+        "mask_ratio": 0.25,
+        "decoder_hidden_dim": 256,
+    }
+    return {
+        "task": task,
+        "seed": None,
+        "feats": feats,
+        "mode": mode,
+        "mask_ratio": 0.25,
+        "pretrain_epochs": int(pretrain_epochs),
+        "optimizer_config": optimizer_config,
+        "optimizer_config_hash": canonical_hash(optimizer_config),
+        "scheduler_config": scheduler_config,
+        "scheduler_config_hash": canonical_hash(scheduler_config),
+        "feature_paths": feature_paths,
+        "feature_hashes": feature_hashes,
+        "label_path": label_path,
+        "label_hash": file_sha256(label_path),
+        "initial_pamfn_hash": initial_hash,
+        "initial_score_head_hash": initial_score_hash,
+        "source_commit": snapshot["git_commit"],
+        "source_branch": snapshot["branch"],
+        "source_diff_stat": snapshot["git_diff_stat"],
+        "source_file_paths": {
+            name: str(path) for name, path in source_paths.items()
+        },
+        "source_file_hashes": {
+            name: file_sha256(path) for name, path in source_paths.items()
+        },
+        "pretrain_config": pretrain_config,
+        "pretrain_config_hash": canonical_hash(pretrain_config),
+        "test_access_count": int(test_access_count),
+    }
+
+
+def validate_pretrain_manifest(
+        checkpoint, task, seed, feats=2, pretrain_epochs=50):
+    manifest = checkpoint.get("pretrain_manifest")
+    if not isinstance(manifest, dict):
+        raise ValueError("CMSR_PRETRAIN_MANIFEST_MISSING")
+    expected = {
+        "task": task,
+        "seed": int(seed),
+        "feats": int(feats),
+        "mode": "cmsr",
+        "mask_ratio": 0.25,
+        "pretrain_epochs": int(pretrain_epochs),
+        "test_access_count": 0,
+    }
+    for field, value in expected.items():
+        if manifest.get(field) != value:
+            raise ValueError("CMSR_PRETRAIN_MANIFEST_MISMATCH: " + field)
+    internal = {
+        "task": checkpoint.get("task"),
+        "seed": checkpoint.get("seed"),
+        "mode": checkpoint.get("mode"),
+        "pretrain_epochs": checkpoint.get("pretrain_epochs"),
+        "test_access_count": checkpoint.get("test_access_count"),
+    }
+    for field, value in internal.items():
+        if value != expected[field]:
+            raise ValueError("CMSR_PRETRAIN_CHECKPOINT_MISMATCH: " + field)
+    if canonical_hash(manifest["optimizer_config"]) != manifest.get(
+            "optimizer_config_hash"):
+        raise ValueError("CMSR_PRETRAIN_OPTIMIZER_HASH_MISMATCH")
+    if canonical_hash(manifest["scheduler_config"]) != manifest.get(
+            "scheduler_config_hash"):
+        raise ValueError("CMSR_PRETRAIN_SCHEDULER_HASH_MISMATCH")
+    if canonical_hash(manifest["pretrain_config"]) != manifest.get(
+            "pretrain_config_hash"):
+        raise ValueError("CMSR_PRETRAIN_CONFIG_HASH_MISMATCH")
+    for name, path in manifest["feature_paths"].items():
+        if file_sha256(path) != manifest["feature_hashes"].get(name):
+            raise ValueError("CMSR_PRETRAIN_FEATURE_HASH_MISMATCH: " + name)
+    if file_sha256(manifest["label_path"]) != manifest.get("label_hash"):
+        raise ValueError("CMSR_PRETRAIN_LABEL_HASH_MISMATCH")
+    for name, path in manifest["source_file_paths"].items():
+        if file_sha256(path) != manifest["source_file_hashes"].get(name):
+            raise ValueError("CMSR_PRETRAIN_SOURCE_HASH_MISMATCH: " + name)
+    snapshot = _git_snapshot()
+    if snapshot["git_commit"] != manifest.get("source_commit"):
+        raise ValueError("CMSR_PRETRAIN_SOURCE_COMMIT_MISMATCH")
+    if snapshot["git_diff_stat"]:
+        raise ValueError("CMSR_PRETRAIN_SOURCE_DIRTY")
+    return manifest
+
+
 def _build_pretrain_loader(dataset_config, seed, shuffle=True):
     dataset = AQADataset(
         dataset_name=dataset_config["dataset_name"],
@@ -376,6 +503,12 @@ def go_cmsr_pretrain(
         "cmsr_pretrain_final.pt" if mode == "cmsr"
         else "temporal_recovery_pretrain_final.pt"
     )
+    manifest = _build_pretrain_manifest(
+        model_config, optimizer_config, dataset_config, mode,
+        pretrain_epochs, initial_hash, initial_score_hash,
+        access["test"],
+    )
+    manifest["seed"] = int(seed)
     payload = {
         "mode": mode,
         "task": dataset_config["dataset_name"],
@@ -391,19 +524,18 @@ def go_cmsr_pretrain(
         "scheduler_state_dict": scheduler.state_dict(),
         "rng_state": rng_state(),
         "test_access_count": access["test"],
+        "pretrain_manifest": manifest,
+        "pretrain_manifest_hash": canonical_hash(manifest),
         "history": history,
     }
     torch.save(payload, output / checkpoint_name)
-    snapshot = _git_snapshot()
-    feature_hashes = {
-        name: file_sha256(path)
-        for name, path in _feature_paths(dataset_config).items()
-    }
     trace = {
         "task": dataset_config["dataset_name"],
         "seed": int(seed),
         "mode": mode,
-        **snapshot,
+        "branch": manifest["source_branch"],
+        "git_commit": manifest["source_commit"],
+        "git_diff_stat": manifest["source_diff_stat"],
         "config_hash": canonical_hash({
             "model": model_config,
             "optimizer": optimizer_config,
@@ -412,10 +544,8 @@ def go_cmsr_pretrain(
             "mask_ratio": 0.25,
             "decoder_hidden_dim": 256,
         }),
-        "dataset_feature_hashes": feature_hashes,
-        "train_label_hash": file_sha256(_label_path(
-            dataset_config["dataset_name"], True
-        )),
+        "dataset_feature_hashes": manifest["feature_hashes"],
+        "train_label_hash": manifest["label_hash"],
         "pretrain_initial_pamfn_hash": initial_hash,
         "supervised_initial_score_head_hash": initial_score_hash,
         "modality_checkpoint_hashes": _modality_checkpoint_hashes(
@@ -423,6 +553,7 @@ def go_cmsr_pretrain(
         ),
         "mask_trace_hash": mask_digest.hexdigest(),
         "test_access_count": access["test"],
+        "pretrain_manifest_hash": canonical_hash(manifest),
         "elapsed_seconds": time.time() - started,
         "system_parameter_count": sum(
             value.numel() for value in system.parameters()

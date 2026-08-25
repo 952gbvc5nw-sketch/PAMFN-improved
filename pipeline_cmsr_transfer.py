@@ -31,6 +31,7 @@ from pipeline_cmsr import (
     _load_checkpoint,
     _prepare_pretrain_batch,
     _same_checkpoint_metrics,
+    validate_pretrain_manifest,
 )
 from utils.reproducibility import (
     isolated_rng,
@@ -95,7 +96,9 @@ def _score_head_hash(state):
     )
 
 
-def _load_and_validate_pretrain(path, task, seed, mode="cmsr"):
+def _load_and_validate_pretrain(
+        path, task, seed, mode="cmsr", require_manifest=False,
+        feats=2, pretrain_epochs=50):
     checkpoint = _load_checkpoint(path)
     expected = {
         "task": task,
@@ -116,6 +119,11 @@ def _load_and_validate_pretrain(path, task, seed, mode="cmsr"):
     missing = [field for field in required if field not in checkpoint]
     if missing:
         raise ValueError("CMSR_TRANSFER_PRETRAIN_MISSING: " + ",".join(missing))
+    if require_manifest:
+        validate_pretrain_manifest(
+            checkpoint, task, seed, feats=feats,
+            pretrain_epochs=pretrain_epochs,
+        )
     return checkpoint
 
 
