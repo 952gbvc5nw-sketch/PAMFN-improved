@@ -31,7 +31,8 @@ def git_blob_sha256(commit, path):
     import hashlib
     try:
         value = subprocess.check_output(
-            ("git", "show", "{}:{}".format(commit, path))
+            ("git", "show", "{}:{}".format(commit, path)),
+            stderr=subprocess.DEVNULL,
         )
     except subprocess.CalledProcessError:
         return "commit_blob_unavailable"
