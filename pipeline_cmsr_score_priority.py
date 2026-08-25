@@ -974,21 +974,28 @@ def _audit_loss_with_fixed_decoder(
     device = next(system.parameters()).device
     online_state = _cpu_state_dict(system.recovery_heads)
     was_training = system.training
-    system.recovery_heads.load_state_dict(fixed_decoder_state)
-    system.eval()
-    inputs, valid_mask, sample_ids, _ = _prepare_pretrain_batch(batch, device)
-    losses = []
-    with torch.no_grad():
-        for modality in MODALITIES:
-            result = system(
-                inputs, valid_mask, sample_ids, task, seed, 0, 0,
-                target_modality=modality,
-            )
-            losses.append(float(result["loss"].item()))
-    system.recovery_heads.load_state_dict(online_state)
-    if was_training:
-        system.train()
-        system.target_embeddings.eval()
+    online_diagnostics = system.pamfn.cmsr_diagnostics
+    try:
+        system.recovery_heads.load_state_dict(fixed_decoder_state)
+        system.pamfn.cmsr_diagnostics = True
+        system.eval()
+        inputs, valid_mask, sample_ids, _ = _prepare_pretrain_batch(
+            batch, device
+        )
+        losses = []
+        with torch.no_grad():
+            for modality in MODALITIES:
+                result = system(
+                    inputs, valid_mask, sample_ids, task, seed, 0, 0,
+                    target_modality=modality,
+                )
+                losses.append(float(result["loss"].item()))
+    finally:
+        system.recovery_heads.load_state_dict(online_state)
+        system.pamfn.cmsr_diagnostics = online_diagnostics
+        if was_training:
+            system.train()
+            system.target_embeddings.eval()
     return float(np.mean(losses))
 
 

@@ -10,6 +10,7 @@ from pipeline_cmsr_score_priority import (
     EPSILON,
     LAMBDA_REC,
     RECOVERY_GRADIENT_CAP,
+    _audit_loss_with_fixed_decoder,
     _assign_gradients,
     _canonical_decoder_state,
     _fresh_reprobe_config_hash,
@@ -41,6 +42,40 @@ class TinyReprobeSystem(nn.Module):
         self.recovery_heads = nn.ModuleDict({
             name: RecoveryHead(2, 2) for name in ("V", "F", "A")
         })
+
+
+class TinyAuditSystem(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.anchor = nn.Parameter(torch.tensor(0.0))
+        self.pamfn = nn.Identity()
+        self.pamfn.cmsr_diagnostics = False
+        self.recovery_heads = nn.Linear(1, 1)
+        self.target_embeddings = nn.Identity()
+
+    def forward(self, *args, **kwargs):
+        assert self.pamfn.cmsr_diagnostics is True
+        return {"loss": self.anchor.new_tensor(1.0)}
+
+
+def test_fixed_decoder_audit_temporarily_enables_diagnostics(monkeypatch):
+    system = TinyAuditSystem()
+    decoder_state = {
+        name: value.detach().clone()
+        for name, value in system.recovery_heads.state_dict().items()
+    }
+    monkeypatch.setattr(
+        score_priority,
+        "_prepare_pretrain_batch",
+        lambda batch, device: ({}, None, ["sample"], None),
+    )
+    loss = _audit_loss_with_fixed_decoder(
+        system, decoder_state, None, "Ball", 0
+    )
+    assert loss == 1.0
+    assert system.pamfn.cmsr_diagnostics is False
+    assert system.training is True
+    assert system.target_embeddings.training is False
 
 
 def test_weighted_recovery_gradient_contains_frozen_lambda():
