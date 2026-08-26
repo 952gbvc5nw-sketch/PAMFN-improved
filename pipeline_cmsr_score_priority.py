@@ -1027,8 +1027,8 @@ def _stage_c_checkpoint(
         system, optimizer, scheduler, epoch, histories, best,
         trace, task, seed, mode, pretrain_hash, static_scale,
         lightweight_logging, fairness_schedule, order_trace,
-        crop_trace, mask_trace, score_rng_trace, recovery_forward_count,
-        source_commit):
+        crop_trace, mask_trace, score_rng_trace, cap_scale_trace,
+        recovery_forward_count, source_commit):
     return {
         "task": task,
         "seed": int(seed),
@@ -1054,6 +1054,7 @@ def _stage_c_checkpoint(
         "supervised_crop_trace": crop_trace,
         "recovery_mask_trace": mask_trace,
         "score_rng_trace": score_rng_trace,
+        "cap_scale_trace": cap_scale_trace,
         "recovery_forward_count": int(recovery_forward_count),
         "epsilon": EPSILON,
     }
@@ -1226,6 +1227,7 @@ def go_cmsr_score_priority_stage_c(
         ("cmsr-score-rng:" + task + ":" + str(seed)).encode("utf-8")
     ).hexdigest()
     recovery_forward_count = 0
+    cap_scale_trace = []
     start_epoch = 0
     if resume and resume_path.exists():
         checkpoint = _load_checkpoint(resume_path)
@@ -1262,6 +1264,7 @@ def go_cmsr_score_priority_stage_c(
         score_rng_trace = checkpoint.get(
             "score_rng_trace", score_rng_trace
         )
+        cap_scale_trace = list(checkpoint.get("cap_scale_trace", ()))
         recovery_forward_count = int(checkpoint.get(
             "recovery_forward_count", 0
         ))
@@ -1665,6 +1668,15 @@ def go_cmsr_score_priority_stage_c(
             "best_avg_coef": float(best["avg_coef"]),
         }
         histories.append(summary)
+        if mode == "norm_cap":
+            cap_scale_trace.extend({
+                "task": task,
+                "seed": int(seed),
+                "mode": mode,
+                "epoch": int(row["epoch"]),
+                "batch_index": int(row["batch_index"]),
+                "cap_scale": float(row["cap_scale"]),
+            } for row in epoch_rows)
         _write_jsonl_atomic(output / "stage_c_history.jsonl", histories)
         if not lightweight_logging:
             _write_csv(
@@ -1684,7 +1696,7 @@ def go_cmsr_score_priority_stage_c(
                 system, optimizer, scheduler, epoch, histories, best,
                 trace, task, seed, mode, pretrain_hash, static_scale,
                 lightweight_logging, fairness_schedule, order_trace,
-                crop_trace, mask_trace, score_rng_trace,
+                crop_trace, mask_trace, score_rng_trace, cap_scale_trace,
                 recovery_forward_count,
                 run_snapshot["git_commit"],
             )
@@ -1839,6 +1851,14 @@ def go_cmsr_score_priority_stage_c(
     _write_csv(output / "recovery_retention.csv", retention_rows)
     aggregate_rows = list(histories)
     total_batches = sum(row["batch_count"] for row in aggregate_rows)
+    if mode == "norm_cap":
+        if len(cap_scale_trace) != total_batches:
+            raise RuntimeError(
+                "CMSR_CAP_SCALE_TRACE_INCOMPLETE: {} != {}".format(
+                    len(cap_scale_trace), total_batches
+                )
+            )
+        _write_csv(output / "cap_scale_trace.csv", cap_scale_trace)
     result = {
         "task": task,
         "seed": int(seed),
@@ -1895,6 +1915,13 @@ def go_cmsr_score_priority_stage_c(
         "cap_scale_median_of_epoch_medians": float(np.median([
             row["cap_scale_median"] for row in aggregate_rows
         ])),
+        "cap_scale_exact_batch_median": (
+            float(np.median([
+                row["cap_scale"] for row in cap_scale_trace
+            ])) if cap_scale_trace else 0.0
+        ),
+        "cap_scale_trace_count": len(cap_scale_trace),
+        "cap_scale_trace_hash": canonical_hash(cap_scale_trace),
         "effective_lambda_mean": float(np.average(
             [row["effective_lambda_mean"] for row in aggregate_rows],
             weights=[row["batch_count"] for row in aggregate_rows],

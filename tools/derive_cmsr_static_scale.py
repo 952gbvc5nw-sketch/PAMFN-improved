@@ -44,10 +44,15 @@ def source_hash(files, root):
 
 def read_task(root, task):
     directory = root / "norm_cap" / task / "gradient_epochs"
-    files = sorted(directory.glob("batch_*.csv"))
+    compact = root / "norm_cap" / task / "cap_scale_trace.csv"
+    files = [compact] if compact.exists() else sorted(
+        directory.glob("batch_*.csv")
+    )
     if not files:
         raise FileNotFoundError(
-            "seed0 Norm-Cap batch logs not found: {}".format(directory)
+            "seed0 Norm-Cap cap trace not found: {} or {}".format(
+                compact, directory
+            )
         )
     scales = []
     for path in files:
@@ -55,10 +60,13 @@ def read_task(root, task):
             for row in csv.DictReader(handle):
                 if row.get("mode") not in (None, "", "norm_cap"):
                     raise ValueError("non-Norm-Cap source row: " + str(path))
-                scales.append(cap_scale(
-                    row["score_grad_norm"],
-                    row["raw_weighted_recovery_grad_norm"],
-                ))
+                if "cap_scale" in row:
+                    scales.append(float(row["cap_scale"]))
+                else:
+                    scales.append(cap_scale(
+                        row["score_grad_norm"],
+                        row["raw_weighted_recovery_grad_norm"],
+                    ))
     if not scales:
         raise ValueError("empty Norm-Cap source rows: " + task)
     values = np.asarray(scales, dtype=np.float64)
@@ -70,6 +78,10 @@ def read_task(root, task):
         "scale_q25": float(np.quantile(values, 0.25)),
         "scale_q75": float(np.quantile(values, 0.75)),
         "cap_trigger_rate": float(np.mean(values < 1.0 - 1e-12)),
+        "source_format": (
+            "compact_exact_batch_cap_scale"
+            if compact.exists() else "full_batch_gradient_logs"
+        ),
         "source_log_hash": source_hash(files, root),
     }, files
 
@@ -101,7 +113,7 @@ def main():
     })
     payload = {
         "source_seed": 0,
-        "source_mode": "norm_cap",
+        "source_mode": "norm_cap_exact_batch_trace",
         "cap": CAP,
         "lambda_rec": LAMBDA_REC,
         "aggregation": "median_of_six_per_task_medians",
@@ -117,7 +129,7 @@ def main():
     lines = [
         "# CMSR Static-Matched frozen scale",
         "",
-        "- Source: seed0 Norm-Cap batch gradient logs",
+        "- Source: seed0 Norm-Cap exact per-batch cap-scale trace",
         "- Aggregation: median of six per-task medians",
         "- `c_static = {:.12g}`".format(static_scale),
         "- `lambda_static = {:.12g}`".format(LAMBDA_REC * static_scale),

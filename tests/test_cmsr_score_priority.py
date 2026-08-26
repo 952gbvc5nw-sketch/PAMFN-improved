@@ -40,6 +40,7 @@ from models.cmsr import RecoveryHead
 from tools.derive_cmsr_static_scale import (
     cap_scale as logged_cap_scale,
     median_of_task_medians,
+    read_task as read_static_scale_task,
 )
 from tools.summarize_cmsr_score_priority import _classification
 
@@ -509,3 +510,20 @@ def test_atomic_jsonl_rewrite_does_not_duplicate_resume_history(tmp_path):
     _write_jsonl_atomic(path, rows)
     loaded = [json.loads(line) for line in path.read_text().splitlines()]
     assert loaded == rows
+
+
+def test_static_scale_reads_compact_exact_batch_trace(tmp_path):
+    trace = tmp_path / "norm_cap" / "TES" / "cap_scale_trace.csv"
+    trace.parent.mkdir(parents=True)
+    trace.write_text(
+        "task,seed,mode,epoch,batch_index,cap_scale\n"
+        "TES,0,norm_cap,0,0,0.2\n"
+        "TES,0,norm_cap,0,1,0.4\n"
+        "TES,0,norm_cap,1,0,0.8\n",
+        encoding="utf-8",
+    )
+    row, files = read_static_scale_task(tmp_path, "TES")
+    assert files == [trace]
+    assert row["batch_count"] == 3
+    assert row["scale_median"] == pytest.approx(0.4)
+    assert row["source_format"] == "compact_exact_batch_cap_scale"

@@ -64,6 +64,7 @@ rows = {
         root / method / "Ball" / "stage_c_result.json", encoding="utf-8"
     )) for method in methods
 }
+cap_trace = root / "norm_cap" / "Ball" / "cap_scale_trace.csv"
 checks = {
     "train_order_same": len({v["supervised_train_order_hash"] for v in rows.values()}) == 1,
     "crop_trace_same": len({v["supervised_crop_trace_hash"] for v in rows.values()}) == 1,
@@ -72,6 +73,11 @@ checks = {
     "pretrain_no_recovery": rows["pretrain_only"]["recovery_forward_count"] == 0,
     "static_dynamic_mask_same": rows["static_matched"]["supervised_recovery_mask_trace_hash"] == rows["norm_cap"]["supervised_recovery_mask_trace_hash"],
     "reload_exact": all(v["checkpoint_reload_max_metric_difference"] <= 1e-6 and v["checkpoint_reload_state_max_abs_difference"] == 0 for v in rows.values()),
+    "norm_cap_exact_trace": (
+        cap_trace.exists()
+        and rows["norm_cap"].get("cap_scale_trace_count", 0) > 0
+        and bool(rows["norm_cap"].get("cap_scale_trace_hash"))
+    ),
 }
 passed = all(checks.values())
 payload = {

@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -165,3 +166,12 @@ def main():
 
 if __name__ == "__main__":
     main()
+    # PyTorch 1.8.1 on the experiment server can hang during interpreter
+    # teardown after this standalone check has already completed.  All files
+    # above are written synchronously; flush the PASS markers and terminate
+    # without entering the problematic library finalizers.  Assertion/errors
+    # still take the normal non-zero path because this line is reached only
+    # after main() returns successfully.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
