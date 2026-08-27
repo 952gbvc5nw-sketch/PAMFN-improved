@@ -5,6 +5,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from models.temporal_cue import (
+    TEMPORAL_CUE_MODES,
+    TemporalCueModule,
+)
+
 
 def _torch_load(path):
     """Load the original pickled branch models on old and new PyTorch."""
@@ -119,7 +124,9 @@ class MultiHeadAttention(nn.Module):
             attention = dropout(attention)
         return torch.matmul(attention, value), attention
 
-    def forward(self, input_query, input_key, input_value, mask=None):
+    def forward(
+            self, input_query, input_key, input_value, mask=None,
+            return_attention=False):
         batch_size = input_value.size(0)
         query, key, value = [
             layer(tensor).view(
@@ -130,12 +137,15 @@ class MultiHeadAttention(nn.Module):
                 (input_query, input_key, input_value),
             )
         ]
-        value, _ = self.self_attention(
+        value, attention = self.self_attention(
             query, key, value, mask=mask, dropout=self.drop
         )
-        return value.transpose(1, 2).contiguous().view(
+        output = value.transpose(1, 2).contiguous().view(
             batch_size, -1, self.num_heads * self.head_dim
         )
+        if return_attention:
+            return output, attention
+        return output
 
 
 class MSFusion(nn.Module):
@@ -227,7 +237,9 @@ class CMFusion(nn.Module):
         )
         return fusion_kind, self.gen_mask(fusion_kind)
 
-    def forward(self, feats, combined_feat, single_fused, tau):
+    def forward(
+            self, feats, combined_feat, single_fused, tau,
+            return_temporal_contribution=False):
         batch_size = combined_feat.shape[0]
         attention = torch.softmax(
             torch.stack(smart_fn(self.proj1, feats, True), dim=1),
@@ -240,9 +252,12 @@ class CMFusion(nn.Module):
             torch.mul(value, torch.stack(feats, dim=1)).sum(dim=1)
             for value in attention
         ]
-        fused_feats = torch.stack([
-            self.pool(self.ffn[index](value) + value)
+        prepool_candidates = [
+            self.ffn[index](value) + value
             for index, value in enumerate(fused_feats)
+        ]
+        fused_feats = torch.stack([
+            self.pool(value) for value in prepool_candidates
         ], dim=2)
         steps = fused_feats.shape[3]
         channels = fused_feats.shape[1]
@@ -262,13 +277,70 @@ class CMFusion(nn.Module):
         mask = mask.permute(0, 2, 1).contiguous().view(
             batch_size * steps, 1, mask.shape[1]
         )
-        fused_feats = self.fusion_f(
-            query, fused_feats, fused_feats, mask=mask
-        )
+        attention = None
+        if return_temporal_contribution:
+            if not isinstance(self.pool, nn.AdaptiveAvgPool1d):
+                raise ValueError(
+                    "temporal contribution requires Stage3 GAP"
+                )
+            fused_feats, attention = self.fusion_f(
+                query, fused_feats, fused_feats, mask=mask,
+                return_attention=True,
+            )
+        else:
+            fused_feats = self.fusion_f(
+                query, fused_feats, fused_feats, mask=mask
+            )
         fused_feats = fused_feats.view(
             batch_size, steps, 1, channels
         ).squeeze(2).permute(0, 2, 1).contiguous()
-        return fused_feats, fusion_kind
+        if not return_temporal_contribution:
+            return fused_feats, fusion_kind
+
+        if steps != 1:
+            raise RuntimeError(
+                "STAGE3_CROSS_DECOMPOSITION_MISMATCH: "
+                f"expected one global query, got {steps}"
+            )
+        candidates = torch.stack(prepool_candidates, dim=2)
+        # [B,D,K,T] -> [B,T,K,D], using the exact value projection
+        # owned by the global attention from this forward.
+        temporal_values = candidates.permute(0, 3, 2, 1)
+        temporal_values = self.fusion_f.linear_layers[2](
+            temporal_values
+        )
+        temporal_values = temporal_values.view(
+            batch_size,
+            temporal_values.shape[1],
+            temporal_values.shape[2],
+            self.fusion_f.num_heads,
+            self.fusion_f.head_dim,
+        ).permute(0, 3, 1, 2, 4)
+        global_attention = attention.view(
+            batch_size,
+            steps,
+            self.fusion_f.num_heads,
+            1,
+            attention.shape[-1],
+        )[:, 0]
+        cross_temporal = (
+            temporal_values
+            * global_attention.squeeze(2)[:, :, None, :, None]
+        ).sum(dim=3)
+        cross_temporal = cross_temporal.permute(
+            0, 2, 1, 3
+        ).contiguous().view(
+            batch_size, candidates.shape[-1], channels
+        ).permute(0, 2, 1).contiguous()
+        raw_cross_error = (
+            cross_temporal.mean(dim=2) - fused_feats.squeeze(2)
+        ).abs().max()
+        return fused_feats, fusion_kind, {
+            "prepool_candidates": candidates,
+            "global_attention": global_attention,
+            "cross_temporal": cross_temporal,
+            "raw_cross_reconstruction_max_error": raw_cross_error,
+        }
 
 
 class FusionBlock(nn.Module):
@@ -292,15 +364,43 @@ class FusionBlock(nn.Module):
             dim, kind_count, cm_heads, gap
         )
 
-    def forward(self, combined, feats, single_feats, tau):
+    def forward(
+            self, combined, feats, single_feats, tau,
+            return_temporal_contribution=False):
         combined = self.conv(combined) + self.short_cut(combined)
         single_fused = self.s_fusion(single_feats, combined)
-        cross_fused, action = self.f_fusion(
-            feats, combined, single_fused, tau
+        cross_result = self.f_fusion(
+            feats,
+            combined,
+            single_fused,
+            tau,
+            return_temporal_contribution=(
+                return_temporal_contribution
+            ),
         )
-        return torch.cat(
+        if return_temporal_contribution:
+            cross_fused, action, temporal_info = cross_result
+        else:
+            cross_fused, action = cross_result
+        global_source = torch.cat(
             [combined, single_fused, cross_fused], dim=1
-        ), action
+        )
+        if not return_temporal_contribution:
+            return global_source, action
+        temporal_steps = temporal_info["cross_temporal"].shape[2]
+        if combined.shape[2] != 1 or single_fused.shape[2] != 1:
+            raise RuntimeError(
+                "STAGE3_CROSS_DECOMPOSITION_MISMATCH: "
+                "non-global Stage3 prefix"
+            )
+        temporal_source = torch.cat([
+            combined.expand(-1, -1, temporal_steps),
+            single_fused.expand(-1, -1, temporal_steps),
+            temporal_info["cross_temporal"],
+        ], dim=1)
+        temporal_info["stage3_temporal_source"] = temporal_source
+        temporal_info["stage3_global_source"] = global_source
+        return global_source, action, temporal_info
 
 
 class PAMFN(nn.Module):
@@ -320,7 +420,9 @@ class PAMFN(nn.Module):
             ordinal_prototype_dim=128,
             ordinal_prototype_temperature=0.1,
             ordinal_prototype_order_margin=0.1,
-            ordinal_prototype_order_scale=0.1):
+            ordinal_prototype_order_scale=0.1,
+            temporal_cue_mode="none",
+            temporal_cue_hidden_dim=128):
         super().__init__()
         for name, value in (
                 ("shared_rank_weight", shared_rank_weight),
@@ -360,6 +462,12 @@ class PAMFN(nn.Module):
                 "ordinal_prototype_temperature must be finite and "
                 "positive"
             )
+        if temporal_cue_mode not in TEMPORAL_CUE_MODES:
+            raise ValueError(
+                f"unsupported temporal_cue_mode: {temporal_cue_mode}"
+            )
+        if temporal_cue_hidden_dim < 1:
+            raise ValueError("temporal_cue_hidden_dim must be positive")
         active_objectives = sum(
             value > 0
             for value in (
@@ -373,6 +481,18 @@ class PAMFN(nn.Module):
             raise ValueError(
                 "pairwise, List-wise, grade-head, and prototype "
                 "supervision are mutually exclusive"
+            )
+        if temporal_cue_mode in ("dense", "sparse") and (
+                active_objectives > 0):
+            raise ValueError(
+                "dense/sparse cues require the official MSE objective"
+            )
+        if temporal_cue_mode in (
+                "ordered_sparse_unguided",
+                "ordered_quality_sparse",
+        ) and ordinal_prototype_weight <= 0:
+            raise ValueError(
+                "ordered temporal cues require ordered prototypes"
             )
         if ordinal_grade_weight > 0 or ordinal_prototype_weight > 0:
             thresholds = np.asarray(
@@ -411,6 +531,8 @@ class PAMFN(nn.Module):
         self.ordinal_prototype_order_scale = float(
             ordinal_prototype_order_scale
         )
+        self.temporal_cue_mode = temporal_cue_mode
+        self.temporal_cue_guidance_scale = 1.0
         self.model_r = _torch_load(osp.join(
             ckpt_dir,
             f"{dataset_name}_rgb_{rgb_ckpt_name}.pth",
@@ -481,7 +603,95 @@ class PAMFN(nn.Module):
             )
             nn.init.normal_(self.quality_prototypes, std=0.02)
             nn.init.normal_(self.quality_axis, std=0.02)
-    def forward(self, input_feats):
+        if self.temporal_cue_mode != "none":
+            # Cue initialization must not change the legacy PAMFN RNG path.
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(20260827)
+                self.temporal_cue = TemporalCueModule(
+                    model_dim * 3,
+                    self.temporal_cue_mode,
+                    hidden_dim=temporal_cue_hidden_dim,
+                )
+    @staticmethod
+    def _stage2_valid_mask(input_valid_mask):
+        mask = input_valid_mask.float().unsqueeze(1)
+        mask = F.max_pool1d(mask, kernel_size=2, stride=2)
+        mask = F.max_pool1d(mask, kernel_size=2, stride=2)
+        return mask.squeeze(1).bool()
+
+    def set_temporal_cue_epoch(self, current_epoch, total_epochs):
+        if self.temporal_cue_mode != "ordered_quality_sparse":
+            self.temporal_cue_guidance_scale = 0.0
+            return
+        warmup_epochs = max(1, int(np.ceil(0.1 * total_epochs)))
+        self.temporal_cue_guidance_scale = min(
+            1.0, float(current_epoch) / warmup_epochs
+        )
+
+    def _temporal_valid_mask(
+            self, input_feats, temporal_metadata, temporal_source):
+        if temporal_metadata is None:
+            raise ValueError(
+                "temporal_metadata is required for temporal cues"
+            )
+        input_length = input_feats["V"].shape[1]
+        valid_length = torch.as_tensor(
+            temporal_metadata["valid_length"],
+            device=temporal_source.device,
+            dtype=torch.long,
+        ).reshape(-1)
+        input_length_meta = torch.as_tensor(
+            temporal_metadata["input_length"],
+            device=temporal_source.device,
+            dtype=torch.long,
+        ).reshape(-1)
+        if not torch.all(input_length_meta == input_length):
+            raise ValueError(
+                "temporal metadata input_length does not match "
+                "the returned feature sequence"
+            )
+        if torch.any(valid_length < 0) or torch.any(
+                valid_length > input_length_meta):
+            raise ValueError(
+                "temporal metadata valid_length is outside the "
+                "returned feature sequence"
+            )
+        positions = torch.arange(
+            input_length, device=temporal_source.device
+        ).unsqueeze(0)
+        stage2_valid_mask = self._stage2_valid_mask(
+            positions < valid_length.unsqueeze(1)
+        )
+        if stage2_valid_mask.shape[1] != temporal_source.shape[2]:
+            raise RuntimeError(
+                "STAGE3_TEMPORAL_MASK_MISMATCH: "
+                f"mask={stage2_valid_mask.shape[1]} "
+                f"source={temporal_source.shape[2]}"
+            )
+        return stage2_valid_mask
+
+    def _local_quality_coordinate(self, temporal_source):
+        local_pre_norm = self.quality_projector(
+            temporal_source.transpose(1, 2)
+        )
+        local_embedding = F.normalize(local_pre_norm, dim=-1)
+        axis = F.normalize(self.quality_axis, dim=0)
+        prototypes = F.normalize(self.quality_prototypes, dim=1)
+        positions = prototypes @ axis
+        center = (positions[0] + positions[-1]) / 2
+        radius = torch.clamp(
+            (positions[-1] - positions[0]) / 2,
+            min=1e-3,
+        )
+        coordinate = torch.tanh(
+            (local_embedding @ axis - center) / radius
+        )
+        return coordinate, local_pre_norm, local_embedding
+
+    def forward(
+            self, input_feats, temporal_metadata=None,
+            return_temporal_quality_source=False,
+            enforce_decomposition_tolerance=True):
         _, feat_r = self.model_r(input_feats)
         _, feat_a = self.model_a(input_feats)
         _, feat_f = self.model_f(input_feats)
@@ -511,19 +721,84 @@ class PAMFN(nn.Module):
             self.tau,
         )
         stage2 = self.gap(stage2)
-        stage3, action3 = self.stage3(
-            stage2,
-            [value[2] for value in feats],
-            [value[3] for value in feats],
-            self.tau,
+        need_temporal_source = (
+            return_temporal_quality_source
+            or self.temporal_cue_mode != "none"
         )
-        score = self.fc(stage3).squeeze(dim=2)
+        if need_temporal_source:
+            stage3, action3, temporal_info = self.stage3(
+                stage2,
+                [value[2] for value in feats],
+                [value[3] for value in feats],
+                self.tau,
+                return_temporal_contribution=True,
+            )
+        else:
+            stage3, action3 = self.stage3(
+                stage2,
+                [value[2] for value in feats],
+                [value[3] for value in feats],
+                self.tau,
+            )
+        cue_diagnostics = None
+        cue_local_pre_norm = None
+        if self.temporal_cue_mode != "none":
+            temporal_source = temporal_info[
+                "stage3_temporal_source"
+            ]
+            global_source = temporal_info[
+                "stage3_global_source"
+            ].squeeze(2)
+            stage2_valid_mask = self._temporal_valid_mask(
+                input_feats,
+                temporal_metadata,
+                temporal_source,
+            )
+            quality_coordinate = None
+            if self.temporal_cue_mode == "ordered_quality_sparse":
+                (
+                    quality_coordinate,
+                    cue_local_pre_norm,
+                    _,
+                ) = self._local_quality_coordinate(temporal_source)
+            cue_global, cue_diagnostics = self.temporal_cue(
+                temporal_source.transpose(1, 2),
+                global_source,
+                stage2_valid_mask,
+                quality_coordinate=quality_coordinate,
+                guidance_scale=self.temporal_cue_guidance_scale,
+            )
+            cue_diagnostics.update({
+                "guidance_scale": torch.tensor(
+                    self.temporal_cue_guidance_scale,
+                    dtype=stage3.dtype,
+                    device=stage3.device,
+                ),
+                "quality_coordinate": (
+                    quality_coordinate
+                    if quality_coordinate is not None
+                    else torch.zeros(
+                        stage2_valid_mask.shape,
+                        dtype=stage3.dtype,
+                        device=stage3.device,
+                    )
+                ),
+            })
+            score_source = cue_global.unsqueeze(2)
+        else:
+            score_source = stage3
+        score = self.fc(score_source).squeeze(dim=2)
         info = {"action": [action1, action2, action3]}
+        if cue_diagnostics is not None:
+            info["temporal_cue_diagnostics"] = cue_diagnostics
         if (
                 self.ordinal_grade_weight > 0
                 or self.ordinal_prototype_weight > 0):
+            global_quality_pre_norm = self.quality_projector(
+                stage3.squeeze(dim=2)
+            )
             quality_embedding = F.normalize(
-                self.quality_projector(stage3.squeeze(dim=2)),
+                global_quality_pre_norm,
                 dim=1,
             )
             info["quality_embedding"] = quality_embedding
@@ -531,6 +806,101 @@ class PAMFN(nn.Module):
                 info["quality_logits"] = self.quality_classifier(
                     quality_embedding
                 )
+        if return_temporal_quality_source:
+            if temporal_metadata is None:
+                raise ValueError(
+                    "temporal_metadata is required when "
+                    "return_temporal_quality_source=True"
+                )
+            if not hasattr(self, "quality_projector"):
+                raise ValueError(
+                    "ordered quality projector is required for "
+                    "temporal quality decomposition"
+                )
+            temporal_source = temporal_info[
+                "stage3_temporal_source"
+            ]
+            global_source = temporal_info["stage3_global_source"]
+            stage2_valid_mask = self._temporal_valid_mask(
+                input_feats,
+                temporal_metadata,
+                temporal_source,
+            )
+            source_error = (
+                temporal_source.mean(dim=2) - global_source.squeeze(2)
+            ).abs().max()
+            if not torch.isfinite(source_error):
+                raise RuntimeError(
+                    "STAGE3_CROSS_DECOMPOSITION_MISMATCH: "
+                    f"{source_error.item():.3e}"
+                )
+            if enforce_decomposition_tolerance and source_error > 1e-5:
+                raise RuntimeError(
+                    "STAGE3_CROSS_DECOMPOSITION_MISMATCH: "
+                    f"{source_error.item():.3e}"
+                )
+            local_quality_pre_norm = (
+                cue_local_pre_norm
+                if cue_local_pre_norm is not None
+                else self.quality_projector(
+                    temporal_source.transpose(1, 2)
+                )
+            )
+            projector_error = (
+                local_quality_pre_norm.mean(dim=1)
+                - global_quality_pre_norm
+            ).abs().max()
+            if not torch.isfinite(projector_error):
+                raise RuntimeError(
+                    "QUALITY_PROJECTOR_DECOMPOSITION_MISMATCH: "
+                    f"{projector_error.item():.3e}"
+                )
+            if (
+                    enforce_decomposition_tolerance
+                    and projector_error > 1e-5):
+                raise RuntimeError(
+                    "QUALITY_PROJECTOR_DECOMPOSITION_MISMATCH: "
+                    f"{projector_error.item():.3e}"
+                )
+            cross_error = (
+                temporal_info["cross_temporal"].mean(dim=2)
+                - global_source[:, -temporal_info[
+                    "cross_temporal"
+                ].shape[1]:, 0]
+            ).abs().max()
+            if not torch.isfinite(cross_error):
+                raise RuntimeError(
+                    "STAGE3_CROSS_DECOMPOSITION_MISMATCH: "
+                    f"cross={cross_error.item():.3e}"
+                )
+            if enforce_decomposition_tolerance and cross_error > 1e-5:
+                raise RuntimeError(
+                    "STAGE3_CROSS_DECOMPOSITION_MISMATCH: "
+                    f"cross={cross_error.item():.3e}"
+                )
+            info.update({
+                "stage3_global_source": global_source.squeeze(2),
+                "stage3_temporal_source": temporal_source.transpose(
+                    1, 2
+                ),
+                "stage2_valid_mask": stage2_valid_mask,
+                "local_quality_embedding": F.normalize(
+                    local_quality_pre_norm, dim=-1
+                ),
+                "global_quality_pre_norm": global_quality_pre_norm,
+                "local_quality_pre_norm": local_quality_pre_norm,
+                "source_reconstruction_max_error": source_error,
+                "cross_reconstruction_max_error": cross_error,
+                "raw_cross_reconstruction_max_error": temporal_info[
+                    "raw_cross_reconstruction_max_error"
+                ],
+                "projector_reconstruction_max_error": (
+                    projector_error
+                ),
+                "raw_projector_reconstruction_max_error": (
+                    projector_error
+                ),
+            })
         return score, info
 
     def call_loss(self, prediction, label, **kwargs):
@@ -545,7 +915,8 @@ class PAMFN(nn.Module):
 
     def call_training_loss_components(
             self, prediction, label, quality_embedding=None,
-            quality_logits=None, **kwargs):
+            quality_logits=None, temporal_cue_diagnostics=None,
+            **kwargs):
         del kwargs
         prediction = prediction.reshape(-1)
         label = label.reshape(-1)
@@ -554,6 +925,20 @@ class PAMFN(nn.Module):
             "score_mse": score_loss,
             "objective": score_loss,
         }
+        if temporal_cue_diagnostics is not None:
+            for name in (
+                    "high_support_ratio",
+                    "low_support_ratio",
+                    "support_overlap_ratio",
+                    "cue_residual_norm",
+                    "high_selected_quality",
+                    "low_selected_quality",
+                    "quality_separation",
+                    "guidance_scale"):
+                key = name if name.startswith("cue_") else f"cue_{name}"
+                components[key] = (
+                    temporal_cue_diagnostics[name]
+                )
         if self.shared_rank_weight > 0:
             rank_loss = self._pairwise_rank_loss(
                 prediction,

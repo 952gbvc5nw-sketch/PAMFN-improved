@@ -74,12 +74,16 @@ class AQADataset(Dataset):
             self, dataset_name, feat_dir,
             rgb_feat, flow_feat, audio_feat,
             squeeze_rgb_feat=None, squeeze_flow_feat=None,
-            is_train=True, segments=-1, **kwargs):
+            is_train=True, segments=-1,
+            return_temporal_metadata=False, **kwargs):
         super().__init__()
         del kwargs
         self.is_train = is_train
         self.squeeze_rgb_feat = squeeze_rgb_feat
         self.squeeze_flow_feat = squeeze_flow_feat
+        self.return_temporal_metadata = bool(
+            return_temporal_metadata
+        )
         self.labels = read_labels(dataset_name, is_train)
         self.datas = self.read_data(
             dataset_name, feat_dir, rgb_feat, flow_feat, audio_feat
@@ -145,6 +149,15 @@ class AQADataset(Dataset):
         rgb_data, flow_data, audio_data = self.squeeze_dim(
             rgb_data, flow_data, audio_data
         )
+        lengths = (len(rgb_data), len(flow_data), len(audio_data))
+        if len(set(lengths)) != 1:
+            raise ValueError(
+                "MODALITY_LENGTH_MISMATCH: "
+                f"sample={sample_name} rgb={lengths[0]} "
+                f"flow={lengths[1]} audio={lengths[2]}"
+            )
+        original_length = lengths[0]
+        valid_length = original_length
 
         if self.is_train:
             if len(rgb_data) > self.segments:
@@ -155,6 +168,7 @@ class AQADataset(Dataset):
                 rgb_data = rgb_data[start_index:stop_index]
                 audio_data = audio_data[start_index:stop_index]
                 flow_data = flow_data[start_index:stop_index]
+                valid_length = self.segments
             elif len(rgb_data) < self.segments:
                 rgb_data = zero_padding_torch(
                     rgb_data, self.segments
@@ -165,7 +179,14 @@ class AQADataset(Dataset):
                 flow_data = zero_padding_torch(
                     flow_data, self.segments
                 )
-        return rgb_data, audio_data, flow_data, label, 0
+        if not self.return_temporal_metadata:
+            return rgb_data, audio_data, flow_data, label, 0
+        metadata = {
+            "sample_id": sample_name,
+            "valid_length": int(valid_length),
+            "input_length": int(len(rgb_data)),
+        }
+        return rgb_data, audio_data, flow_data, label, metadata
 
     def __len__(self):
         return len(self.labels)

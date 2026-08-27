@@ -12,7 +12,8 @@ from utils.utils import AverageMeter
 
 def build_dataset(
         dataset_name, feat_dir, rgb_feat, flow_feat, audio_feat,
-        batch_size=32, num_workers=2, segments=-1):
+        batch_size=32, num_workers=2, segments=-1,
+        return_temporal_metadata=False):
     """Build the official full train/test loaders without split overrides."""
     train_dataset = AQADataset(
         dataset_name=dataset_name,
@@ -24,6 +25,7 @@ def build_dataset(
         segments=segments,
         is_train=True,
         sequence_sampling="legacy",
+        return_temporal_metadata=return_temporal_metadata,
     )
     test_dataset = AQADataset(
         dataset_name=dataset_name,
@@ -35,6 +37,7 @@ def build_dataset(
         segments=segments,
         is_train=False,
         sequence_sampling="legacy",
+        return_temporal_metadata=return_temporal_metadata,
     )
     # Intentionally match the official repository: no private generator and
     # no custom worker_init_fn. This preserves its shuffle/crop RNG path.
@@ -119,12 +122,14 @@ def _device_for(model):
 
 
 def _prepare_batch(batch, device):
-    video, audio, flow, label, _ = batch
+    video, audio, flow, label, metadata = batch
     return {
         "V": video.to(device),
         "F": flow.to(device),
         "A": audio.to(device),
-    }, label.float().to(device)
+    }, label.float().to(device), (
+        metadata if isinstance(metadata, dict) else None
+    )
 
 
 def _spearman(predictions, labels):
@@ -136,7 +141,7 @@ def _spearman(predictions, labels):
 
 def train_epoch(
         model, optimizer, lr_scheduler, dataloader,
-        current_epoch, clip_grad=False):
+        current_epoch, clip_grad=False, total_epochs=None):
     objective_losses = AverageMeter()
     mse_losses = AverageMeter()
     component_losses = {}
@@ -144,11 +149,19 @@ def train_epoch(
     labels = []
     start = time.time()
     device = _device_for(model)
+    cue_epoch = getattr(model, "set_temporal_cue_epoch", None)
+    if cue_epoch is not None and total_epochs is not None:
+        cue_epoch(current_epoch, total_epochs)
     model.train()
 
     for batch in dataloader:
-        model_input, label = _prepare_batch(batch, device)
-        prediction, other_info = model(model_input)
+        model_input, label, metadata = _prepare_batch(batch, device)
+        if metadata is None:
+            prediction, other_info = model(model_input)
+        else:
+            prediction, other_info = model(
+                model_input, temporal_metadata=metadata
+            )
         component_fn = getattr(
             model, "call_training_loss_components", None
         )
@@ -214,8 +227,13 @@ def test_epoch(model, dataloader):
 
     with torch.no_grad():
         for batch in dataloader:
-            model_input, label = _prepare_batch(batch, device)
-            prediction, other_info = model(model_input)
+            model_input, label, metadata = _prepare_batch(batch, device)
+            if metadata is None:
+                prediction, other_info = model(model_input)
+            else:
+                prediction, other_info = model(
+                    model_input, temporal_metadata=metadata
+                )
             loss = model.call_loss(
                 prediction, label, **other_info
             )
@@ -234,15 +252,29 @@ def test_epoch(model, dataloader):
 
 
 def _format_loss_components(components):
+    cue_text = ""
+    if "cue_high_support_ratio" in components:
+        cue_text = (
+            "CueSupport {high:.3f}/{low:.3f} "
+            "Overlap {overlap:.3f} Residual {residual:.4f} "
+            "QSep {separation:.4f} Guide {guide:.3f} \t"
+        ).format(
+            high=components["cue_high_support_ratio"],
+            low=components["cue_low_support_ratio"],
+            overlap=components["cue_support_overlap_ratio"],
+            residual=components["cue_residual_norm"],
+            separation=components["cue_quality_separation"],
+            guide=components["cue_guidance_scale"],
+        )
     if "grade_classification" in components:
-        return (
+        return cue_text + (
             "GradeCE {grade:.4f} AuxX100 {weighted:.4f} \t"
         ).format(
             grade=components["grade_classification"],
             weighted=components["weighted_auxiliary"] * 100,
         )
     if "prototype_classification" in components:
-        return (
+        return cue_text + (
             "ProtoCE {prototype:.4f} Order {order:.4f} "
             "AuxX100 {weighted:.4f} \t"
         ).format(
@@ -251,20 +283,20 @@ def _format_loss_components(components):
             weighted=components["weighted_auxiliary"] * 100,
         )
     if "rank_loss" in components:
-        return (
+        return cue_text + (
             "RankLoss {loss:.4f} AuxX100 {weighted:.4f} \t"
         ).format(
             loss=components["rank_loss"],
             weighted=components["weighted_auxiliary"] * 100,
         )
     if "list_loss" in components:
-        return (
+        return cue_text + (
             "ListLoss {loss:.4f} AuxX100 {weighted:.4f} \t"
         ).format(
             loss=components["list_loss"],
             weighted=components["weighted_auxiliary"] * 100,
         )
-    return ""
+    return cue_text
 
 
 def _ensure_parent(path):
@@ -295,6 +327,7 @@ def train_loop(
             train_dataloader,
             current_epoch,
             clip_grad=clip_grad,
+            total_epochs=epoch_num,
         )
         test_result = test_epoch(model, test_dataloader)
         test_losses.append(test_result["loss_x100"])

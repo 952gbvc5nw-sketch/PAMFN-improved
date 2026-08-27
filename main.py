@@ -8,6 +8,13 @@ from pipeline import go, log_info, print_flops, test_model
 
 
 ACTIONS = ("TES", "PCS", "Ball", "Clubs", "Hoop", "Ribbon")
+TEMPORAL_CUE_MODES = (
+    "none",
+    "dense",
+    "sparse",
+    "ordered_sparse_unguided",
+    "ordered_quality_sparse",
+)
 
 
 def parser_args():
@@ -117,6 +124,11 @@ def parser_args():
         type=float,
         default=0.1,
     )
+    parser.add_argument(
+        "--temporal_cue_mode",
+        choices=TEMPORAL_CUE_MODES,
+        default="none",
+    )
     parser.add_argument("--test", action="store_true")
     parser.add_argument("--print_flops", action="store_true")
     args = parser.parse_args()
@@ -183,6 +195,20 @@ def validate_args(parser, args):
         parser.error(
             "auxiliary supervision requires --multi_modality"
         )
+    if args.temporal_cue_mode != "none" and not args.multi_modality:
+        parser.error("temporal cues require --multi_modality")
+    if args.temporal_cue_mode in ("dense", "sparse") and (
+            active_objectives > 0):
+        parser.error(
+            "dense/sparse cues require the official MSE objective"
+        )
+    if args.temporal_cue_mode in (
+            "ordered_sparse_unguided",
+            "ordered_quality_sparse",
+    ) and args.ordinal_prototype_weight <= 0:
+        parser.error(
+            "ordered temporal cues require ordered prototypes"
+        )
     if args.test and args.print_flops:
         parser.error("--test and --print_flops are mutually exclusive")
 
@@ -219,6 +245,9 @@ def build_configs(args, config):
         "audio_feat": config.features["A"],
         "batch_size": current["batch_size"],
         "num_workers": current["num_workers"],
+        "return_temporal_metadata": (
+            args.temporal_cue_mode != "none"
+        ),
     }
 
     if args.multi_modality:
@@ -269,6 +298,8 @@ def build_configs(args, config):
                     args.ordinal_prototype_order_margin,
                 "ordinal_prototype_order_scale":
                     args.ordinal_prototype_order_scale,
+                "temporal_cue_mode": args.temporal_cue_mode,
+                "temporal_cue_hidden_dim": 128,
             },
         }
     else:
@@ -315,6 +346,23 @@ def log_configuration(log_func, args, epoch_num):
         "Evaluation protocol: official full train/test; original legacy "
         "crop and DataLoader RNG; test every epoch"
     )
+    if args.temporal_cue_mode != "none":
+        cue_kind = (
+            "masked softmax"
+            if args.temporal_cue_mode == "dense"
+            else "masked sparsemax"
+        )
+        log_func(
+            "Temporal cues: "
+            f"mode={args.temporal_cue_mode}; weights={cue_kind}; "
+            "high/low heads; zero-initialized residual; hidden=128; "
+            "single PAMFN forward"
+        )
+        if args.temporal_cue_mode == "ordered_quality_sparse":
+            log_func(
+                "Ordered guidance: detached q_t; fixed scale=1; "
+                "linear warm-up over first 10% epochs"
+            )
     if args.shared_rank_weight > 0:
         log_func(
             "Training objective: official MSE + "
