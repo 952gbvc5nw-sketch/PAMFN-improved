@@ -5,6 +5,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from models.ordinal_contrastive import (
+    ORDINAL_CONTRASTIVE_MODES,
+    contrastive_warmup_scale,
+    fixed_ordinal_margin_matrix,
+    ordinal_contrastive_loss,
+    prototype_calibrated_margin_matrix,
+)
+
 
 def _torch_load(path):
     """Load the original pickled branch models on old and new PyTorch."""
@@ -320,7 +328,8 @@ class PAMFN(nn.Module):
             ordinal_prototype_dim=128,
             ordinal_prototype_temperature=0.1,
             ordinal_prototype_order_margin=0.1,
-            ordinal_prototype_order_scale=0.1):
+            ordinal_prototype_order_scale=0.1,
+            ordinal_contrastive_mode="none"):
         super().__init__()
         for name, value in (
                 ("shared_rank_weight", shared_rank_weight),
@@ -359,6 +368,18 @@ class PAMFN(nn.Module):
             raise ValueError(
                 "ordinal_prototype_temperature must be finite and "
                 "positive"
+            )
+        if ordinal_contrastive_mode not in ORDINAL_CONTRASTIVE_MODES:
+            raise ValueError(
+                "unsupported ordinal_contrastive_mode: "
+                f"{ordinal_contrastive_mode}"
+            )
+        if (
+                ordinal_contrastive_mode != "none"
+                and ordinal_prototype_weight <= 0):
+            raise ValueError(
+                "ordinal contrastive supervision requires ordered "
+                "prototypes"
             )
         active_objectives = sum(
             value > 0
@@ -411,6 +432,10 @@ class PAMFN(nn.Module):
         self.ordinal_prototype_order_scale = float(
             ordinal_prototype_order_scale
         )
+        self.ordinal_contrastive_mode = ordinal_contrastive_mode
+        self._ordinal_contrastive_margin = None
+        self._ordinal_contrastive_margin_diagnostics = None
+        self._ordinal_contrastive_warmup = 1.0
         self.model_r = _torch_load(osp.join(
             ckpt_dir,
             f"{dataset_name}_rgb_{rgb_ckpt_name}.pth",
@@ -481,6 +506,68 @@ class PAMFN(nn.Module):
             )
             nn.init.normal_(self.quality_prototypes, std=0.02)
             nn.init.normal_(self.quality_axis, std=0.02)
+
+    def set_ordinal_contrastive_epoch(
+            self, current_epoch, total_epochs):
+        """Freeze prototype-derived margins for one training epoch."""
+        if self.ordinal_contrastive_mode == "none":
+            return
+        self._ordinal_contrastive_warmup = contrastive_warmup_scale(
+            current_epoch, total_epochs
+        )
+        with torch.no_grad():
+            prototypes = F.normalize(
+                self.quality_prototypes.detach(), dim=1
+            )
+            axis = F.normalize(self.quality_axis.detach(), dim=0)
+            positions = prototypes @ axis
+            gaps = positions[1:] - positions[:-1]
+            span = positions[-1] - positions[0]
+        fallback = False
+        max_margin = (
+            (self.ordinal_num_grades - 1)
+            * self.ordinal_prototype_order_margin
+        )
+        fixed_margin = fixed_ordinal_margin_matrix(
+            self.ordinal_num_grades,
+            device=self.quality_prototypes.device,
+            dtype=self.quality_prototypes.dtype,
+            margin_per_grade=self.ordinal_prototype_order_margin,
+        )
+        if self.ordinal_contrastive_mode == "npair":
+            margin = torch.zeros(
+                self.ordinal_num_grades,
+                self.ordinal_num_grades,
+                device=self.quality_prototypes.device,
+                dtype=self.quality_prototypes.dtype,
+            )
+        elif self.ordinal_contrastive_mode == "fixed_ordinal_margin":
+            margin = fixed_margin
+        else:
+            margin, geometry = prototype_calibrated_margin_matrix(
+                self.quality_prototypes,
+                self.quality_axis,
+                max_margin=max_margin,
+                fallback_margin_per_grade=(
+                    self.ordinal_prototype_order_margin
+                ),
+            )
+            positions = geometry["positions"]
+            gaps = geometry["gaps"]
+            span = geometry["span"]
+            fallback = geometry["fallback"]
+        self._ordinal_contrastive_margin = margin.detach()
+        self._ordinal_contrastive_margin_diagnostics = {
+            "positions": positions.detach(),
+            "gaps": gaps.detach(),
+            "span": span.detach(),
+            "fallback": fallback,
+            "margin_difference_normalized": (
+                (margin - fixed_margin).abs().mean()
+                / max(max_margin, 1e-12)
+            ).detach(),
+        }
+
     def forward(self, input_feats):
         _, feat_r = self.model_r(input_feats)
         _, feat_a = self.model_a(input_feats)
@@ -612,6 +699,22 @@ class PAMFN(nn.Module):
                 prototype_loss
                 + self.ordinal_prototype_order_scale * order_loss
             )
+            contrastive_loss = None
+            contrastive_diagnostics = {}
+            if getattr(
+                    self, "ordinal_contrastive_mode", "none"
+            ) != "none":
+                contrastive_loss, contrastive_diagnostics = (
+                    self._ordinal_contrastive_loss_components(
+                        quality_embedding,
+                        label,
+                    )
+                )
+                auxiliary = (
+                    auxiliary
+                    + self._ordinal_contrastive_warmup
+                    * contrastive_loss
+                )
             weighted = self.ordinal_prototype_weight * auxiliary
             components.update({
                 "prototype_classification": prototype_loss,
@@ -619,6 +722,19 @@ class PAMFN(nn.Module):
                 "weighted_auxiliary": weighted,
                 "objective": score_loss + weighted,
             })
+            if contrastive_loss is not None:
+                components.update({
+                    "ordinal_contrastive": contrastive_loss,
+                    "contrastive_warmup": contrastive_loss.new_tensor(
+                        self._ordinal_contrastive_warmup
+                    ),
+                    "weighted_contrastive": (
+                        self.ordinal_prototype_weight
+                        * self._ordinal_contrastive_warmup
+                        * contrastive_loss
+                    ),
+                })
+                components.update(contrastive_diagnostics)
             return components
         return components
 
@@ -687,6 +803,54 @@ class PAMFN(nn.Module):
             prototype_loss
             + self.ordinal_prototype_order_scale * order_loss
         )
+
+    def _ordinal_contrastive_loss_components(
+            self, embedding, target):
+        if getattr(
+                self, "ordinal_contrastive_mode", "none"
+        ) == "none":
+            return embedding.sum() * 0.0, {}
+        if self._ordinal_contrastive_margin is None:
+            # Direct unit-level calls may not pass through pipeline.train_loop.
+            self.set_ordinal_contrastive_epoch(0, 1)
+        grades = torch.bucketize(
+            target.detach(), self.ordinal_thresholds
+        )
+        margin = self._ordinal_contrastive_margin.to(
+            device=embedding.device, dtype=embedding.dtype
+        )
+        loss, diagnostics = ordinal_contrastive_loss(
+            embedding, grades, margin
+        )
+        geometry = self._ordinal_contrastive_margin_diagnostics
+        if geometry is not None:
+            diagnostics["prototype_margin_fallback"] = loss.new_tensor(
+                float(geometry["fallback"])
+            )
+            diagnostics["contrastive_margin_fallback"] = diagnostics[
+                "prototype_margin_fallback"
+            ]
+            diagnostics["margin_difference_normalized"] = geometry[
+                "margin_difference_normalized"
+            ].to(device=embedding.device, dtype=embedding.dtype)
+            diagnostics["prototype_position_span"] = geometry[
+                "span"
+            ].to(device=embedding.device, dtype=embedding.dtype)
+            for index, value in enumerate(
+                    geometry["positions"], start=0):
+                diagnostics[f"prototype_position_{index}"] = value.to(
+                    device=embedding.device, dtype=embedding.dtype
+                )
+            for index, value in enumerate(geometry["gaps"], start=1):
+                diagnostics[f"prototype_gap_{index}"] = value.to(
+                    device=embedding.device, dtype=embedding.dtype
+                )
+            for row in range(margin.shape[0]):
+                for column in range(margin.shape[1]):
+                    diagnostics[
+                        f"prototype_margin_{row}_{column}"
+                    ] = margin[row, column].detach()
+        return loss, diagnostics
 
     def _pairwise_rank_loss(
             self, prediction, target, min_label_gap=1e-8,

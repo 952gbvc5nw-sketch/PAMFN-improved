@@ -74,12 +74,17 @@ class AQADataset(Dataset):
             self, dataset_name, feat_dir,
             rgb_feat, flow_feat, audio_feat,
             squeeze_rgb_feat=None, squeeze_flow_feat=None,
-            is_train=True, segments=-1, **kwargs):
+            is_train=True, segments=-1, return_sample_id=False,
+            audit_crop=False, return_audit_metadata=False,
+            **kwargs):
         super().__init__()
         del kwargs
         self.is_train = is_train
         self.squeeze_rgb_feat = squeeze_rgb_feat
         self.squeeze_flow_feat = squeeze_flow_feat
+        self.return_sample_id = bool(return_sample_id)
+        self.audit_crop = bool(audit_crop)
+        self.return_audit_metadata = bool(return_audit_metadata)
         self.labels = read_labels(dataset_name, is_train)
         self.datas = self.read_data(
             dataset_name, feat_dir, rgb_feat, flow_feat, audio_feat
@@ -145,17 +150,27 @@ class AQADataset(Dataset):
         rgb_data, flow_data, audio_data = self.squeeze_dim(
             rgb_data, flow_data, audio_data
         )
+        original_length = len(rgb_data)
+        start_index = 0
+        stop_index = original_length
+        padded = False
 
         if self.is_train:
             if len(rgb_data) > self.segments:
-                start_index = np.random.randint(
-                    len(rgb_data) - self.segments
-                )
+                if self.audit_crop:
+                    start_index = (
+                        len(rgb_data) - self.segments
+                    ) // 2
+                else:
+                    start_index = np.random.randint(
+                        len(rgb_data) - self.segments
+                    )
                 stop_index = start_index + self.segments
                 rgb_data = rgb_data[start_index:stop_index]
                 audio_data = audio_data[start_index:stop_index]
                 flow_data = flow_data[start_index:stop_index]
             elif len(rgb_data) < self.segments:
+                padded = True
                 rgb_data = zero_padding_torch(
                     rgb_data, self.segments
                 )
@@ -165,7 +180,16 @@ class AQADataset(Dataset):
                 flow_data = zero_padding_torch(
                     flow_data, self.segments
                 )
-        return rgb_data, audio_data, flow_data, label, 0
+        metadata = sample_name if self.return_sample_id else 0
+        if self.return_audit_metadata:
+            metadata = {
+                "sample_id": sample_name,
+                "original_length": original_length,
+                "crop_start": start_index,
+                "crop_stop": stop_index,
+                "padded": int(padded),
+            }
+        return rgb_data, audio_data, flow_data, label, metadata
 
     def __len__(self):
         return len(self.labels)

@@ -1,4 +1,5 @@
 import argparse
+import json
 import math
 import os
 from functools import partial
@@ -31,6 +32,15 @@ def parser_args():
     parser.add_argument("--ckpt_path", default="")
     parser.add_argument("--save_base_model", default="")
     parser.add_argument("--save_final_model", default="")
+    parser.add_argument("--test_metrics_json", default="")
+    parser.add_argument(
+        "--diagnostics_jsonl", default="",
+        help="optional structured per-epoch diagnostics output",
+    )
+    parser.add_argument(
+        "--reproducibility_audit", default="",
+        help="optional initial-state and actual train-order hash output",
+    )
     parser.add_argument(
         "--shared_rank_weight",
         type=float,
@@ -117,6 +127,29 @@ def parser_args():
         type=float,
         default=0.1,
     )
+    parser.add_argument(
+        "--ordinal_contrastive_mode",
+        choices=(
+            "none",
+            "npair",
+            "fixed_ordinal_margin",
+            "prototype_calibrated",
+        ),
+        default="none",
+        help=(
+            "parameter-free training-only contrastive regularizer on "
+            "the existing ordered quality embedding"
+        ),
+    )
+    parser.add_argument(
+        "--quality_aux_mode",
+        choices=("legacy", "ordered_prototype"),
+        default="legacy",
+        help=(
+            "explicit experiment label; ordered_prototype requires the "
+            "existing ordinal prototype objective and does not alter it"
+        ),
+    )
     parser.add_argument("--test", action="store_true")
     parser.add_argument("--print_flops", action="store_true")
     args = parser.parse_args()
@@ -182,6 +215,20 @@ def validate_args(parser, args):
             and not args.multi_modality):
         parser.error(
             "auxiliary supervision requires --multi_modality"
+        )
+    if (
+            args.ordinal_contrastive_mode != "none"
+            and args.ordinal_prototype_weight <= 0):
+        parser.error(
+            "--ordinal_contrastive_mode requires "
+            "--ordinal_prototype_weight > 0"
+        )
+    if (
+            args.quality_aux_mode == "ordered_prototype"
+            and args.ordinal_prototype_weight <= 0):
+        parser.error(
+            "--quality_aux_mode ordered_prototype requires "
+            "--ordinal_prototype_weight > 0"
         )
     if args.test and args.print_flops:
         parser.error("--test and --print_flops are mutually exclusive")
@@ -269,6 +316,8 @@ def build_configs(args, config):
                     args.ordinal_prototype_order_margin,
                 "ordinal_prototype_order_scale":
                     args.ordinal_prototype_order_scale,
+                "ordinal_contrastive_mode":
+                    args.ordinal_contrastive_mode,
             },
         }
     else:
@@ -362,6 +411,13 @@ def log_configuration(log_func, args, epoch_num):
             f"order_margin={args.ordinal_prototype_order_margin:g}; "
             f"order_scale={args.ordinal_prototype_order_scale:g}"
         )
+        if args.ordinal_contrastive_mode != "none":
+            log_func(
+                "PC-OCR: mode="
+                f"{args.ordinal_contrastive_mode}; no new parameters; "
+                "anchor-balanced all positive-negative pairs; "
+                "contrastive warmup=first 10%; max prototype margin=0.3"
+            )
         log_func(
             "Train-only quality quantiles: "
             + ", ".join(f"{value:.6f}" for value in thresholds)
@@ -397,13 +453,22 @@ def main():
             current["ckpt_dir"],
             f"{args.action}_multimodal.pth",
         )
-        test_model(
+        result = test_model(
             model_kwargs=model_config,
             dataset_kwargs=dataset_config,
             ckpt_path=checkpoint,
             log_func=log_func,
             seed=args.seed,
         )
+        if args.test_metrics_json:
+            parent = os.path.dirname(os.path.abspath(
+                args.test_metrics_json
+            ))
+            os.makedirs(parent, exist_ok=True)
+            with open(
+                    args.test_metrics_json, "w", encoding="utf-8"
+            ) as handle:
+                json.dump(result, handle, indent=2)
         return
 
     results = go(
@@ -418,6 +483,8 @@ def main():
         log_func=log_func,
         seed=args.seed,
         clip_grad=current["clip_grad"],
+        diagnostics_jsonl=args.diagnostics_jsonl,
+        reproducibility_audit=args.reproducibility_audit,
     )
     print("%.4f\t%.4f\t%.4f\t%.4f" % results[:4])
 
