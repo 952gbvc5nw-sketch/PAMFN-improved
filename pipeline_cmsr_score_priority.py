@@ -4,6 +4,7 @@ The module is intentionally isolated from the default PAMFN training path.
 All scoring experiments retain the original Legacy train/test protocol.
 """
 
+import contextlib
 import copy
 import csv
 import hashlib
@@ -19,9 +20,10 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from datasets import AQADataset, read_labels
-from models.cmsr import MODALITIES, RecoveryHead
+from models.cmsr import CMSRPretrainer, MODALITIES, RecoveryHead
 from pipeline import (
     _spearman,
+    build_model,
     build_lr_scheduler,
     build_optimizer,
     setup_seed,
@@ -62,8 +64,104 @@ LAMBDA_REC = 0.1
 RECOVERY_GRADIENT_CAP = 0.5
 EPSILON = 1e-12
 REPROBE_EPOCHS = 20
-STAGE_C_MODES = ("joint", "pcgrad", "norm_cap", "spca")
+STAGE_C_MODES = ("score_only", "joint", "pcgrad", "norm_cap", "spca")
 CHECKPOINT_METRIC_TOLERANCE = 1e-6
+
+
+def _quality_signature(model_config):
+    configuration = model_config.get("model_conf", {})
+    weight = float(configuration.get("ordinal_prototype_weight", 0.0))
+    return {
+        "ordered": bool(weight > 0),
+        "prototype_weight": weight,
+        "prototype_dim": int(
+            configuration.get("ordinal_prototype_dim", 128)
+        ),
+        "temperature": float(
+            configuration.get("ordinal_prototype_temperature", 0.1)
+        ),
+        "order_margin": float(
+            configuration.get("ordinal_prototype_order_margin", 0.1)
+        ),
+        "order_scale": float(
+            configuration.get("ordinal_prototype_order_scale", 0.1)
+        ),
+    }
+
+
+def _factorial_method(mode, quality_signature):
+    ordered = bool(quality_signature["ordered"])
+    if mode == "score_only":
+        return "ordered" if ordered else "base"
+    if mode == "norm_cap":
+        return "ordered_cmsr" if ordered else "cmsr"
+    return mode
+
+
+def _base_model_config(model_config):
+    configuration = copy.deepcopy(model_config)
+    model = configuration.get("model_conf", {})
+    model["ordinal_grade_weight"] = 0.0
+    model["ordinal_coral_weight"] = 0.0
+    model["ordinal_prototype_weight"] = 0.0
+    model["ordinal_quality_thresholds"] = ()
+    return configuration
+
+
+def _stage_c_system(model_config, pretrain, seed, pamfn_state=None):
+    """Build Stage C while isolating auxiliary initialization RNG.
+
+    The ordinary base system is always constructed first, so the global RNG
+    advances exactly as it does in historical Base/CMSR.  Ordered-only
+    parameters are then constructed under a private RNG and the common PAMFN
+    and CMSR state is copied from the base system.
+    """
+    signature = _quality_signature(model_config)
+    if not signature["ordered"]:
+        return _system_at_state(model_config, pretrain, pamfn_state)
+
+    auxiliary_prefixes = (
+        "quality_projector.", "quality_prototypes", "quality_axis",
+        "ordinal_thresholds", "ordinal_grade_centers",
+    )
+    common_pamfn_state = pamfn_state
+    has_auxiliary_state = bool(
+        pamfn_state
+        and any(name.startswith(auxiliary_prefixes) for name in pamfn_state)
+    )
+    if has_auxiliary_state:
+        common_pamfn_state = {
+            name: value for name, value in pamfn_state.items()
+            if not name.startswith(auxiliary_prefixes)
+        }
+    base = _system_at_state(
+        _base_model_config(model_config), pretrain, common_pamfn_state
+    )
+    common_state = _cpu_state_dict(base)
+    task = model_config.get("model_conf", {}).get("dataset_name", "unknown")
+    with isolated_rng(stable_seed(
+            "ordered_cmsr_auxiliary_initialization", task, seed)):
+        system = CMSRPretrainer(build_model(**model_config), "cmsr")
+    incompatible = system.load_state_dict(common_state, strict=False)
+    expected = {
+        "pamfn.quality_prototypes",
+        "pamfn.quality_axis",
+        "pamfn.ordinal_thresholds",
+        "pamfn.quality_projector.weight",
+        "pamfn.quality_projector.bias",
+    }
+    if set(incompatible.missing_keys) != expected or incompatible.unexpected_keys:
+        raise RuntimeError(
+            "ORDERED_CMSR_STATE_LAYOUT_MISMATCH: missing={} unexpected={}"
+            .format(
+                sorted(incompatible.missing_keys),
+                sorted(incompatible.unexpected_keys),
+            )
+        )
+    if has_auxiliary_state:
+        system.pamfn.load_state_dict(pamfn_state)
+    del base
+    return system
 
 
 def _stage_c_finite_coef(value):
@@ -770,7 +868,7 @@ def go_material_conflict_audit(
     return result
 
 
-def _build_stage_c_loaders(dataset_config):
+def _build_stage_c_loaders(dataset_config, generator_seed=None):
     common = {
         "dataset_name": dataset_config["dataset_name"],
         "feat_dir": dataset_config["feat_dir"],
@@ -784,10 +882,15 @@ def _build_stage_c_loaders(dataset_config):
     }
     train = AQADataset(is_train=True, **common)
     test = AQADataset(is_train=False, **common)
+    generator = None
+    if generator_seed is not None:
+        generator = torch.Generator()
+        generator.manual_seed(int(generator_seed))
     return (
         DataLoader(
             train, batch_size=dataset_config["batch_size"], shuffle=True,
             pin_memory=False, num_workers=dataset_config["num_workers"],
+            generator=generator,
         ),
         DataLoader(
             test, batch_size=1, shuffle=False,
@@ -856,7 +959,9 @@ def _fixed_audit_recovery(
         dataset, batch_size=32, shuffle=False,
         pin_memory=False, num_workers=0,
     )
-    system = _system_at_state(model_config, pretrain, pamfn_state)
+    system = _stage_c_system(
+        model_config, pretrain, seed, pamfn_state
+    )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     system.requires_grad_(False)
     system.to(device).eval()
@@ -922,7 +1027,8 @@ def _audit_loss_with_fixed_decoder(
 
 def _stage_c_checkpoint(
         system, optimizer, scheduler, epoch, histories, best,
-        trace, task, seed, mode, pretrain_hash):
+        trace, data_trace, task, seed, mode, pretrain_hash,
+        quality_signature, factorial, loader_generator_state):
     return {
         "task": task,
         "seed": int(seed),
@@ -937,10 +1043,14 @@ def _stage_c_checkpoint(
         "histories": histories,
         "best": best,
         "rolling_trace": trace,
+        "data_trace": data_trace,
         "pretrain_checkpoint_hash": pretrain_hash,
         "lambda_rec": LAMBDA_REC,
         "recovery_gradient_cap": RECOVERY_GRADIENT_CAP,
         "epsilon": EPSILON,
+        "quality_signature": quality_signature,
+        "factorial": bool(factorial),
+        "loader_generator_state": loader_generator_state,
     }
 
 
@@ -966,8 +1076,8 @@ def go_cmsr_score_priority_stage_c(
         model_config, optimizer_config, scheduler_config, dataset_config,
         epoch_num, mode, output_dir, pretrain_checkpoint, audit_ids,
         seed=0, clip_grad=False, max_optimizer_steps=0, resume=False,
-        log_func=None):
-    """Run one Joint/PCGrad/Cap/SPCA Legacy component experiment."""
+        factorial=False, log_func=None):
+    """Run one score-only or CMSR score-priority Legacy experiment."""
     if mode not in STAGE_C_MODES:
         raise ValueError("unknown Stage-C mode: " + str(mode))
     if max_optimizer_steps not in (0, 2):
@@ -976,13 +1086,26 @@ def go_cmsr_score_priority_stage_c(
     task = dataset_config["dataset_name"]
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
+    recovery_active = mode != "score_only"
+    quality_signature = _quality_signature(model_config)
+    factorial_method = _factorial_method(mode, quality_signature)
     setup_seed(seed)
-    train_loader, test_loader = _build_stage_c_loaders(dataset_config)
+    train_loader, test_loader = _build_stage_c_loaders(
+        dataset_config,
+        generator_seed=(
+            stable_seed("ordered_cmsr_loader", task, seed)
+            if factorial else None
+        ),
+    )
     pretrain = _load_and_validate_pretrain(
         pretrain_checkpoint, task, seed, "cmsr"
     )
-    system = _system_at_state(model_config, pretrain)
-    system.pamfn.load_state_dict(pretrain["supervised_pamfn_state_dict"])
+    system = _stage_c_system(
+        model_config,
+        pretrain,
+        seed,
+        pretrain["supervised_pamfn_state_dict"],
+    )
     for parameter in system.target_embeddings.parameters():
         parameter.requires_grad_(False)
     roles = _named_role_parameters(system)
@@ -993,6 +1116,13 @@ def go_cmsr_score_priority_stage_c(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     system.to(device)
     initial_state_hash = state_dict_sha256(system.pamfn.state_dict())
+    common_initial_state_hash = state_dict_sha256(
+        system.pamfn.state_dict(),
+        include=lambda name: not name.startswith((
+            "quality_projector.", "quality_prototypes", "quality_axis",
+            "ordinal_thresholds",
+        )),
+    )
     fixed_decoder_state = {
         name[len("recovery_heads."):]: value.detach().cpu().clone()
         for name, value in pretrain["system_state_dict"].items()
@@ -1024,6 +1154,9 @@ def go_cmsr_score_priority_stage_c(
     trace = hashlib.sha256(
         ("cmsr-stage-c:" + task + ":" + str(seed)).encode("utf-8")
     ).hexdigest()
+    data_trace = hashlib.sha256(
+        ("ordered-cmsr-data:" + task + ":" + str(seed)).encode("utf-8")
+    ).hexdigest()
     start_epoch = 0
     if resume and resume_path.exists():
         checkpoint = _load_checkpoint(resume_path)
@@ -1035,9 +1168,18 @@ def go_cmsr_score_priority_stage_c(
             "lambda_rec": LAMBDA_REC,
             "recovery_gradient_cap": RECOVERY_GRADIENT_CAP,
             "epsilon": EPSILON,
+            "quality_signature": quality_signature,
+            "factorial": bool(factorial),
         }
         for field, value in expected.items():
-            if checkpoint.get(field) != value:
+            observed = checkpoint.get(field)
+            if field == "quality_signature" and observed is None:
+                observed = _quality_signature(
+                    _base_model_config(model_config)
+                )
+            if field == "factorial" and observed is None:
+                observed = False
+            if observed != value:
                 raise RuntimeError(
                     "CMSR_STAGE_C_RESUME_MISMATCH: " + field
                 )
@@ -1048,6 +1190,14 @@ def go_cmsr_score_priority_stage_c(
         histories = list(checkpoint["histories"])
         best = checkpoint["best"]
         trace = checkpoint["rolling_trace"]
+        data_trace = checkpoint.get("data_trace", data_trace)
+        if factorial:
+            loader_state = checkpoint.get("loader_generator_state")
+            if loader_state is None or train_loader.generator is None:
+                raise RuntimeError(
+                    "ORDERED_CMSR_RESUME_LOADER_STATE_MISSING"
+                )
+            train_loader.generator.set_state(loader_state)
         start_epoch = int(checkpoint["epoch"]) + 1
         restore_rng_state(checkpoint["rng_state"])
         log_func("CMSR Stage C exact resume from epoch {}".format(start_epoch))
@@ -1072,40 +1222,74 @@ def go_cmsr_score_priority_stage_c(
             )
             labels = batch[3].float().to(device).reshape(-1)
             modality = MODALITIES[batch_index % len(MODALITIES)]
-            prediction, _ = system.pamfn(inputs)
-            score_loss = torch.mean(
-                (prediction.reshape(-1) - labels) ** 2
+            score_rng = (
+                isolated_rng(stable_seed(
+                    "ordered_cmsr_score_forward", task, seed,
+                    epoch, batch_index,
+                ))
+                if factorial else contextlib.nullcontext()
             )
+            with score_rng:
+                prediction, information = system.pamfn(inputs)
+            score_components = system.pamfn.call_training_loss_components(
+                prediction, labels, **information
+            )
+            score_loss = score_components["score_mse"]
+            score_objective = score_components["objective"]
+            prototype_loss = score_components.get("prototype_classification")
+            order_loss = score_components.get("prototype_order")
             shared = roles["shared"]
             score_only = roles["score_only"]
             recovery_only = roles["recovery_only"]
             score_parameters = [row[1] for row in shared + score_only]
             score_all = torch.autograd.grad(
-                score_loss, score_parameters, allow_unused=True
+                score_objective, score_parameters, allow_unused=True
             )
             shared_score = score_all[:len(shared)]
             score_head_grads = score_all[len(shared):]
 
-            recovery = system(
-                inputs, valid_mask, sample_ids, task, seed,
-                epoch, batch_index, target_modality=modality,
-            )
-            weighted_recovery_loss = LAMBDA_REC * recovery["loss"]
-            recovery_parameters = [
-                row[1] for row in shared + recovery_only
-            ]
-            recovery_all = torch.autograd.grad(
-                weighted_recovery_loss, recovery_parameters,
-                allow_unused=True,
-            )
-            shared_recovery = recovery_all[:len(shared)]
-            decoder_grads = recovery_all[len(shared):]
+            if recovery_active:
+                recovery_rng = (
+                    isolated_rng(stable_seed(
+                        "ordered_cmsr_recovery_forward", task, seed,
+                        epoch, batch_index, modality,
+                    ))
+                    if factorial else contextlib.nullcontext()
+                )
+                with recovery_rng:
+                    recovery = system(
+                        inputs, valid_mask, sample_ids, task, seed,
+                        epoch, batch_index, target_modality=modality,
+                    )
+                weighted_recovery_loss = LAMBDA_REC * recovery["loss"]
+                recovery_parameters = [
+                    row[1] for row in shared + recovery_only
+                ]
+                recovery_all = torch.autograd.grad(
+                    weighted_recovery_loss, recovery_parameters,
+                    allow_unused=True,
+                )
+                shared_recovery = recovery_all[:len(shared)]
+                decoder_grads = recovery_all[len(shared):]
+            else:
+                zero = score_loss.detach() * 0.0
+                recovery = {"loss": zero, "mask_trace": []}
+                weighted_recovery_loss = zero
+                shared_recovery = [None for _ in shared]
+                decoder_grads = [None for _ in recovery_only]
             combined, used_recovery, diagnostic = combine_shared_gradients(
                 shared_score, shared_recovery, mode
             )
             _require_finite(
                 "CMSR_STAGE_C",
-                [score_loss.item(), recovery["loss"].item()]
+                [
+                    score_loss.item(), score_objective.item(),
+                    recovery["loss"].item(),
+                ]
+                + [
+                    value.item() for value in (prototype_loss, order_loss)
+                    if value is not None
+                ]
                 + [
                     diagnostic[variant][name]
                     for variant in ("raw", "post_projection", "used")
@@ -1158,6 +1342,15 @@ def go_cmsr_score_priority_stage_c(
                 "batch_index": int(batch_index),
                 "target_modality": modality,
                 "score_loss": float(score_loss.item()),
+                "score_objective": float(score_objective.item()),
+                "prototype_classification": (
+                    float(prototype_loss.item())
+                    if prototype_loss is not None else 0.0
+                ),
+                "prototype_order": (
+                    float(order_loss.item())
+                    if order_loss is not None else 0.0
+                ),
                 "recovery_loss": float(recovery["loss"].item()),
                 "weighted_recovery_loss": float(
                     weighted_recovery_loss.item()
@@ -1194,18 +1387,39 @@ def go_cmsr_score_priority_stage_c(
                 "modality": modality,
                 "mask_trace": recovery["mask_trace"],
             })
+            data_trace = _rolling_trace(data_trace, {
+                "epoch": epoch,
+                "batch": batch_index,
+                "sample_ids": sample_ids,
+                "crop_starts": metadata["crop_start"].tolist(),
+            })
         if scheduler is not None:
             scheduler.step(epoch + 1)
-        evaluation_rng_state = rng_state()
-        test_result = test_epoch(
-            system.pamfn, test_loader, return_predictions=True
-        )
+        if factorial:
+            with isolated_rng(stable_seed(
+                    "ordered_cmsr_test", task, seed, epoch)):
+                evaluation_rng_state = rng_state()
+                test_result = test_epoch(
+                    system.pamfn, test_loader, return_predictions=True
+                )
+        else:
+            evaluation_rng_state = rng_state()
+            test_result = test_epoch(
+                system.pamfn, test_loader, return_predictions=True
+            )
         test_coef, test_coef_defined = _stage_c_finite_coef(
             test_result["coef"]
         )
-        audit_recovery_loss = _audit_loss_with_fixed_decoder(
-            system, fixed_decoder_state, audit_batch, task, seed
+        audit_rng = (
+            isolated_rng(stable_seed(
+                "ordered_cmsr_audit", task, seed, epoch
+            ))
+            if factorial else contextlib.nullcontext()
         )
+        with audit_rng:
+            audit_recovery_loss = _audit_loss_with_fixed_decoder(
+                system, fixed_decoder_state, audit_batch, task, seed
+            )
         recent_losses = [
             row["test_loss_x100"] for row in histories[-9:]
         ] + [test_result["loss_x100"]]
@@ -1250,6 +1464,15 @@ def go_cmsr_score_priority_stage_c(
             "optimizer_steps": int(step_count),
             "score_loss": float(np.mean([
                 row["score_loss"] for row in epoch_rows
+            ])),
+            "score_objective": float(np.mean([
+                row["score_objective"] for row in epoch_rows
+            ])),
+            "prototype_classification": float(np.mean([
+                row["prototype_classification"] for row in epoch_rows
+            ])),
+            "prototype_order": float(np.mean([
+                row["prototype_order"] for row in epoch_rows
             ])),
             "recovery_loss": float(np.mean([
                 row["recovery_loss"] for row in epoch_rows
@@ -1331,15 +1554,24 @@ def go_cmsr_score_priority_stage_c(
         )
         resume_payload = _stage_c_checkpoint(
             system, optimizer, scheduler, epoch, histories, best,
-            trace, task, seed, mode, pretrain_hash,
+            trace, data_trace, task, seed, mode, pretrain_hash,
+            quality_signature, factorial,
+            (
+                train_loader.generator.get_state()
+                if train_loader.generator is not None else None
+            ),
         )
         _save_torch_atomic(resume_payload, resume_path)
         log_func(
-            "CMSRStageC[{}/{}] mode={} Score {:.6f} Rec {:.6f} "
+            "CMSRStageC[{}/{}] mode={} Score {:.6f} Obj {:.6f} "
+            "Proto {:.4f} Order {:.4f} Rec {:.6f} "
             "Coef {:.2f} Avg {:.2f} Best {:.2f} Neg {:.1f}% "
             "Material {:.1f}% Project {:.1f}% Cap {:.1f}% "
             "RawRatio {:.3f} UsedRatio {:.3f} AuditRec {:.6f}".format(
                 epoch, epoch_num, mode, summary["score_loss"],
+                summary["score_objective"],
+                summary["prototype_classification"],
+                summary["prototype_order"],
                 summary["recovery_loss"], summary["test_coef"],
                 summary["average_coef"], summary["best_coef"],
                 100 * summary["negative_sign_conflict_rate"],
@@ -1355,7 +1587,12 @@ def go_cmsr_score_priority_stage_c(
 
     if best["pamfn_state_dict"] is None:
         raise RuntimeError("CMSR_STAGE_C_BEST_CHECKPOINT_MISSING")
-    reloaded = _system_at_state(model_config, pretrain).to(device)
+    reloaded = _stage_c_system(
+        model_config,
+        pretrain,
+        seed,
+        pretrain["supervised_pamfn_state_dict"],
+    ).to(device)
     reloaded.load_state_dict(best["system_state_dict"])
     reload_state_difference = _state_dict_max_abs_difference(
         best["system_state_dict"], reloaded.state_dict()
@@ -1405,6 +1642,7 @@ def go_cmsr_score_priority_stage_c(
         "task": task,
         "seed": int(seed),
         "mode": mode,
+        "factorial_method": factorial_method,
         "best_epoch": int(best["epoch"]),
         "state_dict_max_abs_difference": reload_state_difference,
         "metric_differences": reload_metric_differences,
@@ -1472,6 +1710,7 @@ def go_cmsr_score_priority_stage_c(
         "task": task,
         "seed": int(seed),
         "mode": mode,
+        "factorial_method": factorial_method,
         "evaluation_protocol": "legacy",
         "epoch_num": int(epoch_num),
         "smoke_optimizer_steps": int(max_optimizer_steps),
@@ -1490,11 +1729,16 @@ def go_cmsr_score_priority_stage_c(
         ),
         "checkpoint_reload_reference_source": reload_reference_source,
         "initial_pamfn_hash": initial_state_hash,
+        "common_initial_pamfn_hash": common_initial_state_hash,
         "pretrain_checkpoint_hash": pretrain_hash,
         "supervised_rolling_trace_hash": trace,
+        "supervised_data_trace_hash": data_trace,
         "lambda_rec": LAMBDA_REC,
         "recovery_gradient_cap": RECOVERY_GRADIENT_CAP,
         "epsilon": EPSILON,
+        "recovery_active": recovery_active,
+        "quality_signature": quality_signature,
+        "factorial": bool(factorial),
         "projection_trigger_rate": float(sum(
             row["projection_trigger_count"] for row in aggregate_rows
         ) / total_batches),

@@ -88,7 +88,7 @@ def parser_args():
     parser.add_argument("--cmsr_score_priority_output_dir", default="")
     parser.add_argument(
         "--cmsr_score_priority_mode",
-        choices=("joint", "pcgrad", "norm_cap", "spca"),
+        choices=("score_only", "joint", "pcgrad", "norm_cap", "spca"),
         default="joint",
     )
     parser.add_argument(
@@ -96,6 +96,14 @@ def parser_args():
         help="Stage-C smoke only; zero or exactly two optimizer steps",
     )
     parser.add_argument("--cmsr_score_priority_resume", action="store_true")
+    parser.add_argument(
+        "--ordered_cmsr_factorial",
+        action="store_true",
+        help=(
+            "enable the RNG-isolated Base/Ordered/CMSR 2x2 experiment; "
+            "valid only for Stage C score_only or norm_cap"
+        ),
+    )
     parser.add_argument(
         "--reference_smoke_steps", type=int, default=0,
         help="PMRDS smoke only; zero or exactly two optimizer steps",
@@ -286,6 +294,22 @@ def parser_args():
 def validate_args(parser, args):
     transfer_active = args.cmsr_transfer_operation != "none"
     score_priority_active = args.cmsr_score_priority_operation != "none"
+    ordered_cmsr_factorial = bool(args.ordered_cmsr_factorial)
+    valid_factorial_request = bool(
+        ordered_cmsr_factorial
+        and score_priority_active
+        and args.cmsr_score_priority_operation == "stage_c"
+        and args.cmsr_score_priority_mode in ("score_only", "norm_cap")
+        and args.quality_aux_mode in ("none", "ordered_prototype")
+    )
+    if ordered_cmsr_factorial and not valid_factorial_request:
+        parser.error(
+            "--ordered_cmsr_factorial requires Stage C score_only/norm_cap "
+            "with quality_aux_mode none/ordered_prototype"
+        )
+    if args.cmsr_score_priority_mode == "score_only" and not (
+            valid_factorial_request):
+        parser.error("score_only is reserved for --ordered_cmsr_factorial")
     cmsr_active = (
         args.representation_pretrain != "none"
         or args.cmsr_supervised_smoke
@@ -303,12 +327,19 @@ def validate_args(parser, args):
             parser.error("CMSR cannot be combined with reference scoring")
         if args.scorer_mode != "original" or args.rubric_mode != "none":
             parser.error("CMSR must be isolated from scorer/rubric modules")
-        if args.quality_aux_mode not in (None, "none"):
+        if (
+                args.quality_aux_mode not in (None, "none")
+                and not valid_factorial_request):
             parser.error("CMSR Stage A cannot use a quality auxiliary")
-        if any(value > 0 for value in (
-                args.shared_rank_weight, args.shared_list_weight,
-                args.ordinal_grade_weight, args.ordinal_coral_weight,
-                args.ordinal_prototype_weight)):
+        forbidden_auxiliary = (
+            args.shared_rank_weight,
+            args.shared_list_weight,
+            args.ordinal_grade_weight,
+            args.ordinal_coral_weight,
+        )
+        if any(value > 0 for value in forbidden_auxiliary) or (
+                args.ordinal_prototype_weight > 0
+                and not valid_factorial_request):
             parser.error("CMSR must be isolated from auxiliary objectives")
     if transfer_active:
         if args.representation_pretrain != "none":
@@ -1113,6 +1144,7 @@ def main():
             clip_grad=current["clip_grad"],
             max_optimizer_steps=args.cmsr_score_priority_steps,
             resume=args.cmsr_score_priority_resume,
+            factorial=args.ordered_cmsr_factorial,
             **common,
         )
         return
